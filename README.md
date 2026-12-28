@@ -22,13 +22,14 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Navigation | Go to file, symbol, line and declaration. Find usages (by text), file structure, search and replace in files |
 | Build | Build, bundle, unit tests, lint, dependencies, clean. Errors are listed and underlined in the editor |
 | Run | Install and launch on a phone or emulator, Logcat with level, text and app filters |
+| Debug | Breakpoints in Kotlin and Java, step over, into and out, pause, call stack, threads, variables, watches, pause on crashes, attach to a running app |
 | Devices | List devices, create and start emulators, take screenshots |
 | Layouts | Live XML layout preview (approximate), click a view to jump to its code |
 | Other | SDK package manager, APK analyzer, Git status, diff, commit, pull and push, command runner |
 
 ## What is missing compared with Android Studio
 
-- Debugger with breakpoints
+- Debugger extras: conditional breakpoints, changing values while paused, running methods from a watch, and C++ code
 - CPU, memory and network profilers
 - Compose preview, and drag-and-drop layout editing
 - Full Kotlin and Java analysis. Completion reads declarations and class files, so it cannot infer every type, and errors appear after a build instead of while typing
@@ -45,14 +46,26 @@ Use Ctrl instead of Cmd on Linux and Windows.
 | Keys | Action |
 | --- | --- |
 | Cmd+R, Cmd+F9 | Run, build |
+| Cmd+Shift+D, Cmd+F8 | Debug, toggle breakpoint |
+| F9, F8, F7, Shift+F8 | Resume, step over, step into, step out |
 | Cmd+Shift+O or Cmd+P, Cmd+T, Cmd+L | Go to file, symbol, line |
 | Cmd+B, Cmd+[, Alt+F7 | Declaration, back, usages |
 | Cmd+F, Cmd+Shift+F | Find in file, find in all files |
 | Ctrl+Space, Alt+Enter | Complete, import the name at the cursor |
 | Cmd+/, Cmd+D | Toggle comment, duplicate line |
 
+## Debugging
+
+Click beside a line number to add a breakpoint, then choose Debug. The app starts, waits for the debugger, and stops at the line. A hollow dot means the running app has not loaded code for that line. Breakpoints are kept in FerroStudio's settings folder, not in your project.
+
+Watches read names, fields and indexes, such as `user.tags[0]`. They never run your app's code. Only one debugger can be attached to an app, so detach Android Studio first. The app must be a debuggable build.
+
+On a Mac keyboard, F7 to F9 need the fn key unless function keys are set as standard.
+
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
+
+Two tests need an emulator and are skipped by default: `debugs_on_android` and `debugging_through_the_window`. Their comments say what to set.
 
 Gradle's wrapper files in `assets/` are from the Gradle project, under the Apache License 2.0.

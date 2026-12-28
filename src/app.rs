@@ -1,13 +1,14 @@
 //! Application state, background work and the main window.
 use crate::classfile::Library;
-use crate::editor::{Buffer, Theme};
+use crate::debug::{self, Break, Ev, Frame, Req, Session, Step, Target, Var};
+use crate::editor::{Buffer, Marks, Theme};
 use crate::proc::{Cmd, Console, Event, Job, JobId};
 use crate::project::{self, Hit, Index, Module, Problem, Symbol};
 use crate::sdk::{self, Device, Package, Tools};
 use crate::templates::Template;
 use crate::{apk, layout, logcat};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -15,19 +16,19 @@ use std::time::{Duration, Instant};
 
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
-    Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>),
+    Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev),
 }
 
 /// What a running process is for, and what follows if it succeeds.
 pub enum Work {
-    Build(After), Install { serial: String, app: String, apk: PathBuf }, Launch,
+    Build(After), Install { serial: String, app: String, debug: bool }, Launch,
     Logcat(String), Terminal, Sdk { refresh: bool }, Emulator,
 }
 #[derive(Clone)]
-pub enum After { Nothing, Run { module: Module, variant: String, serial: String }, Apk { module: Module, variant: String } }
+pub enum After { Nothing, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff }
+pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side { Files, Structure, Git }
 
@@ -86,7 +87,16 @@ pub struct Log { pub all: VecDeque<logcat::Entry>, pub view: Vec<usize>, pub min
 #[derive(Default)]
 struct Poll { adb: Option<PathBuf>, serial: String, app: String }
 
+#[derive(Default)]
+pub struct Debug {
+    pub on: Option<Session>, turn: u64, pub attached: bool, pub status: String, target: Option<(String, String)>,
+    pub breaks: HashMap<PathBuf, BTreeSet<usize>>, live: HashSet<(PathBuf, usize)>, pub crashes: bool,
+    pub paused: bool, pub threads: Vec<(u64, String)>, pub thread: u64, pub frames: Vec<Frame>, pub frame: usize, exec: Option<(PathBuf, usize)>,
+    pub vars: Vec<Var>, pub kids: HashMap<u64, Vec<Var>>, pub open: HashSet<String>, pub watches: Vec<String>, pub seen: Vec<(String, Result<Var, String>)>, pub watch_input: String,
+}
+
 pub struct App {
+    pub dbg: Debug,
     pub ctx: egui::Context, pub tx: Sender<Msg>, rx: Receiver<Msg>, ptx: Sender<Event>, poll: Arc<Mutex<Poll>>,
     pub cfg: Config, pub tools: Tools, pub lib: Library, pub lib_ready: bool,
     pub project: Option<Project>, pub buffers: Vec<Buffer>, pub active: usize,
@@ -116,7 +126,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App {
+        let mut a = App { dbg: Debug::default(),
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -202,6 +212,8 @@ impl App {
 
     pub fn open_project(&mut self, root: PathBuf) {
         if self.buffers.iter().any(Buffer::dirty) { self.dialog = Some(Dialog::OpenProject(root)); return }
+        self.save_breaks();
+        self.debug(Req::Detach);
         self.buffers.clear();
         self.active = 0;
         self.problems.clear();
@@ -214,6 +226,7 @@ impl App {
         self.cfg.recents.retain(|r| r != &root);
         self.cfg.recents.insert(0, root.clone());
         self.cfg.save();
+        self.load_breaks(&root);
         self.project = Some(Project { root, modules, index: Index::default(), indexing: false, git: None });
         self.reindex();
         self.refresh_git();
@@ -312,7 +325,7 @@ impl App {
         format!("{}:{verb}{v}", if self.module == ":" { "" } else { &self.module })
     }
     pub fn build_variant(&mut self, after: After) { let t = self.task_name("assemble"); self.gradle(&[&t], after) }
-    pub fn run_app(&mut self) {
+    pub fn run_app(&mut self, debug: bool) {
         let Some(module) = self.current_module() else { return };
         if !module.app { self.notify(format!("{} is a library. Pick an app module to run.", module.name), true); return }
         if !self.devices.iter().any(|d| d.serial == self.serial && d.state == "device") {
@@ -321,7 +334,7 @@ impl App {
             return;
         }
         let (variant, serial) = (self.variant.clone(), self.serial.clone());
-        self.build_variant(After::Run { module, variant, serial });
+        self.build_variant(After::Run { module, variant, serial, debug });
     }
     pub fn sdk_job(&mut self, c: Cmd, refresh: bool) {
         if self.jobs.values().any(|(w, _)| matches!(w, Work::Sdk { .. })) { self.notify("Wait for the current SDK task to finish.", true); return }
@@ -354,26 +367,26 @@ impl App {
                 match after {
                     After::Nothing => {}
                     After::Apk { module, variant } => match project::built_apk(&module, &variant) { Some((p, _)) => self.analyze(p), None => self.notify("Gradle finished but no APK was found for this variant.", true) },
-                    After::Run { module, variant, serial } => {
+                    After::Run { module, variant, serial, debug } => {
                         let (Some((apk, app)), Some(adb)) = (project::built_apk(&module, &variant), self.tools.adb()) else { self.notify("Gradle finished but no APK was found for this variant.", true); return };
                         self.build.line(format!("$ adb install {}", apk.display()));
                         self.build_label = format!("Installing on {serial}");
                         let c = sdk::adb(&adb, &serial, &["install", "-r", "-t", &apk.display().to_string()]);
-                        self.spawn(Work::Install { serial, app, apk }, c);
+                        self.spawn(Work::Install { serial, app, debug }, c);
                     }
                 }
             }
-            Work::Install { serial, app, apk } => {
+            Work::Install { serial, app, debug } => {
                 if code != 0 {
                     self.build_label = "Install failed".into();
                     if self.build.lines.iter().any(|l| l.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")) { self.build.line("The installed copy was signed with another key. Uninstall it from the device first, which also deletes its data.") }
-                    let _ = apk;
                     return;
                 }
                 let Some(adb) = self.tools.adb() else { return };
                 { let mut p = self.poll.lock().unwrap(); p.serial = serial.clone(); p.app = app.clone(); }
                 self.log.pids.clear();
                 self.start_logcat(&serial);
+                if debug { self.build_label = format!("Debugging {app}"); self.start_debug(Target::Launch { adb, serial: serial.clone(), app: app.clone() }, serial, app); return }
                 self.build.line(format!("$ launching {app}"));
                 self.build_label = format!("Launching {app}");
                 self.spawn(Work::Launch, sdk::adb(&adb, &serial, &["shell", "monkey", "-p", &app, "-c", "android.intent.category.LAUNCHER", "1"]));
@@ -445,6 +458,7 @@ impl App {
                 },
                 Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
                 Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
+                Msg::Debug(t, e) => if t == self.dbg.turn { self.debug_event(e) },
                 Msg::Apk(Ok(r)) => self.apk = Some(r),
                 Msg::Apk(Err(e)) => self.notify(e, true),
             }
@@ -505,6 +519,14 @@ impl App {
         // Longer chords go first: a plain Cmd+O check also accepts Cmd+Shift+O.
         if hit(cmd_shift(Key::F)) { let s = self.buffers.get(self.active).map(|b| b.selection().to_string()); self.find_in_files(s, false) }
         if hit(cmd_shift(Key::O)) || hit(cmd(Key::P)) { self.palette(Pal::Files) }
+        if hit(cmd_shift(Key::D)) { self.run_app(true) }
+        if hit(cmd(Key::F8)) { self.toggle_break() }
+        if self.dbg.paused {
+            if hit(Sc::new(M::SHIFT, Key::F8)) { self.debug(Req::Step(Step::Out)) }
+            if hit(Sc::new(M::NONE, Key::F8)) { self.debug(Req::Step(Step::Over)) }
+            if hit(Sc::new(M::NONE, Key::F7)) { self.debug(Req::Step(Step::Into)) }
+            if hit(Sc::new(M::NONE, Key::F9)) { self.debug(Req::Resume) }
+        }
         if hit(cmd(Key::O)) { self.pick_folder() }
         if hit(cmd(Key::T)) { self.palette(Pal::Symbols) }
         if hit(cmd(Key::L)) { self.palette(Pal::Line) }
@@ -512,7 +534,7 @@ impl App {
         if hit(cmd(Key::W)) { self.close_buffer(self.active, false) }
         if hit(cmd(Key::F)) { let s = self.buffers.get(self.active).map(|b| b.selection().to_string()).filter(|s| !s.is_empty() && !s.contains('\n')); if let Some(s) = s { self.find.query = s } self.find.open = true; self.find.focus = true }
         if hit(cmd(Key::B)) { self.goto_definition() }
-        if hit(cmd(Key::R)) { self.run_app() }
+        if hit(cmd(Key::R)) { self.run_app(false) }
         if hit(cmd(Key::F9)) { self.build_variant(After::Nothing) }
         if hit(cmd(Key::OpenBracket)) { self.go_back() }
         if hit(Sc::new(M::ALT, Key::F7)) { let w = self.buffers.get(self.active).map(|b| b.word().to_string()); self.find_in_files(w, true) }
@@ -566,6 +588,19 @@ impl App {
                 if item(ui, "Show dependencies", None) { act = Some(Box::new(|a| { let (t, c) = (format!("{}:dependencies", a.module.trim_end_matches(':')), format!("{}CompileClasspath", a.variant)); a.gradle(&[&t, "--configuration", &c], After::Nothing) })) }
                 if item(ui, "Clean", None) { act = Some(Box::new(|a| a.gradle(&["clean"], After::Nothing))) }
             }));
+            ui.add_enabled_ui(has, |ui| ui.menu_button("Debug", |ui| {
+                ui.set_min_width(240.0);
+                let (p, on) = (self.dbg.paused, self.dbg.on.is_some());
+                let mut step = |ui: &mut egui::Ui, ok: bool, t: &str, s: Sc, r: Req| if ui.add_enabled_ui(ok, |ui| item(ui, t, Some(s))).inner { act = Some(Box::new(move |a| a.debug(r))) };
+                step(ui, p, "Resume", Sc::new(M::NONE, Key::F9), Req::Resume);
+                step(ui, p, "Step over", Sc::new(M::NONE, Key::F8), Req::Step(Step::Over));
+                step(ui, p, "Step into", Sc::new(M::NONE, Key::F7), Req::Step(Step::Into));
+                step(ui, p, "Step out", Sc::new(M::SHIFT, Key::F8), Req::Step(Step::Out));
+                ui.separator();
+                if item(ui, "Debug app", Some(cmd_shift(Key::D))) { act = Some(Box::new(|a| a.run_app(true))) }
+                if ui.add_enabled_ui(!on, |ui| item(ui, "Attach to running app", None)).inner { act = Some(Box::new(App::attach_debug)) }
+                if item(ui, "Toggle breakpoint", Some(cmd(Key::F8))) { act = Some(Box::new(App::toggle_break)) }
+            }));
             ui.menu_button("Tools", |ui| {
                 if item(ui, "Devices", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Devices))) }
                 if item(ui, "SDK packages", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Sdk))) }
@@ -592,7 +627,8 @@ impl App {
                 if stop.clicked() { self.stop_where(|w| matches!(w, Work::Build(_) | Work::Install { .. } | Work::Launch)) }
                 if ui.add_enabled(!busy, egui::Button::new("Build")).on_hover_text(self.ctx.format_shortcut(&cmd(Key::F9))).clicked() { self.build_variant(After::Nothing) }
                 let run = egui::Button::new(RichText::new("Run").color(Color32::WHITE).strong()).fill(Color32::from_rgb(0xa8, 0x4a, 0x26));
-                if ui.add_enabled(!busy, run).on_hover_text(self.ctx.format_shortcut(&cmd(Key::R))).clicked() { self.run_app() }
+                if ui.add_enabled(!busy, run).on_hover_text(self.ctx.format_shortcut(&cmd(Key::R))).clicked() { self.run_app(false) }
+                if ui.add_enabled(!busy, egui::Button::new("Debug")).on_hover_text(self.ctx.format_shortcut(&cmd_shift(Key::D))).clicked() { self.run_app(true) }
                 ui.add_space(8.0);
                 let label = |d: &Device| if d.model.is_empty() { d.serial.clone() } else { d.model.clone() };
                 let cur = self.devices.iter().find(|d| d.serial == self.serial).map_or("No device".into(), label);
@@ -609,7 +645,7 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
+            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
                 let n = if p == Pane::Problems && !self.problems.is_empty() { format!("{n} {}", self.problems.len()) } else { n.to_string() };
@@ -696,7 +732,16 @@ impl App {
             });
         }
         let probs: Vec<Problem> = self.problems.iter().filter(|p| p.file == b.path).cloned().collect();
-        egui::CentralPanel::no_frame().show(ui, |ui| b.show(ui, &th, ix, &self.lib, &probs));
+        let path = b.path.clone();
+        let mut marks = Marks {
+            breaks: self.dbg.breaks.get(&path).cloned().unwrap_or_default(), toggled: false,
+            live: self.dbg.attached.then(|| self.dbg.live.iter().filter(|l| l.0 == path).map(|l| l.1).collect()),
+            exec: self.dbg.exec.as_ref().filter(|e| e.0 == path).map(|e| e.1),
+        };
+        egui::CentralPanel::no_frame().show(ui, |ui| b.show(ui, &th, ix, &self.lib, &probs, &mut marks));
+        let (toggled, now) = (marks.toggled, marks.breaks);
+        if now.is_empty() { self.dbg.breaks.remove(&path); } else if self.dbg.breaks.get(&path) != Some(&now) { self.dbg.breaks.insert(path, now); }
+        if toggled { self.breaks_changed() }
     }
 
     fn find_bar(&mut self, ui: &mut egui::Ui) {
@@ -740,6 +785,110 @@ impl App {
     }
 }
 
+// ---- Debugger ----
+impl App {
+    fn breaks_file(root: &Path) -> PathBuf {
+        // FNV-1a, so the name stays the same between runs and Rust versions.
+        let h = root.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        Config::path().with_file_name("breakpoints").join(format!("{h:016x}.txt"))
+    }
+    pub fn save_breaks(&self) {
+        let Some(p) = &self.project else { return };
+        let f = Self::breaks_file(&p.root);
+        let mut s: Vec<String> = self.dbg.breaks.iter().flat_map(|(p, l)| l.iter().map(move |l| format!("{l} {}\n", p.display()))).collect();
+        s.sort();
+        if s.is_empty() { let _ = std::fs::remove_file(f); } else { let _ = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(f, s.concat())); }
+    }
+    fn load_breaks(&mut self, root: &Path) {
+        self.dbg.breaks.clear();
+        for l in std::fs::read_to_string(Self::breaks_file(root)).unwrap_or_default().lines() {
+            if let Some((n, p)) = l.split_once(' ') && let Ok(n) = n.parse::<usize>() && n > 0 && Path::new(p).is_file() { self.dbg.breaks.entry(p.into()).or_default().insert(n); }
+        }
+    }
+    pub fn break_list(&self) -> Vec<Break> {
+        let mut v = vec![];
+        for (p, lines) in &self.dbg.breaks {
+            let pkg = match self.buffers.iter().find(|b| &b.path == p) { Some(b) => debug::package_of(&b.text), None => debug::package_of(&std::fs::read_to_string(p).unwrap_or_default()) };
+            for l in lines { v.push(Break { path: p.clone(), line: *l, pkg: pkg.clone(), file: p.file_name().unwrap_or_default().to_string_lossy().into() }) }
+        }
+        v.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        v
+    }
+    pub fn breaks_changed(&mut self) { self.save_breaks(); let b = self.break_list(); self.debug(Req::Breaks(b)) }
+    fn toggle_break(&mut self) {
+        let Some(b) = self.buffers.get(self.active).filter(|b| matches!(b.lang, crate::syntax::Lang::Kotlin | crate::syntax::Lang::Java)) else { return };
+        let (p, l) = (b.path.clone(), b.line_col().0);
+        let s = self.dbg.breaks.entry(p).or_default();
+        if !s.remove(&l) { s.insert(l); }
+        self.breaks_changed();
+    }
+    pub fn debug(&mut self, r: Req) { if let Some(s) = &self.dbg.on { s.send(r) } }
+    pub fn start_debug(&mut self, t: Target, serial: String, app: String) {
+        self.debug(Req::Detach);
+        let d = &mut self.dbg;
+        d.turn += 1;
+        (d.attached, d.paused, d.exec, d.target) = (false, false, None, Some((serial, app)));
+        d.live.clear();
+        d.status = "Starting".into();
+        let (turn, tx, ctx) = (d.turn, self.tx.clone(), self.ctx.clone());
+        let first = vec![Req::Watches(d.watches.clone()), Req::Crashes(d.crashes), Req::Breaks(self.break_list())];
+        self.dbg.on = Some(Session::start(t, first, move |e| { let _ = tx.send(Msg::Debug(turn, e)); ctx.request_repaint(); }));
+        self.pane = Some(Pane::Debug);
+    }
+    pub fn attach_debug(&mut self) {
+        let Some(m) = self.current_module() else { return };
+        let Some((_, app)) = project::built_apk(&m, &self.variant) else { self.notify("Build the app once first, so its application id is known.", true); return };
+        let Some(adb) = self.tools.adb().filter(|_| !self.serial.is_empty()) else { self.notify("No device is ready.", true); self.pane = Some(Pane::Devices); return };
+        let serial = self.serial.clone();
+        self.start_debug(Target::Attach { adb, serial: serial.clone(), app: app.clone() }, serial, app);
+    }
+    pub fn stop_debugged_app(&mut self) {
+        let (Some((serial, app)), Some(adb)) = (self.dbg.target.clone(), self.tools.adb()) else { return };
+        self.debug(Req::Detach);
+        self.task(move || match sdk::adb(&adb, &serial, &["shell", "am", "force-stop", &app]).output() { Ok(_) => Msg::Note(format!("Stopped {app}."), false), Err(e) => Msg::Note(e, true) });
+    }
+    /// Finds the project file a stack frame came from.
+    fn frame_file(&self, f: &Frame) -> Option<PathBuf> {
+        let same: Vec<&PathBuf> = self.project.as_ref()?.index.files.iter().filter(|p| p.file_name().is_some_and(|n| *n == *f.file)).collect();
+        same.iter().find(|p| p.parent().is_some_and(|d| d.ends_with(f.pkg.replace('.', "/")))).or_else(|| same.iter().find(|p| debug::package_of(&std::fs::read_to_string(p).unwrap_or_default()) == f.pkg)).map(|p| p.to_path_buf())
+    }
+    /// Marks the selected frame's line and shows it in the editor.
+    pub fn show_frame(&mut self, i: usize) {
+        self.dbg.frame = i;
+        self.dbg.exec = self.dbg.frames.get(i).filter(|f| f.line > 0).and_then(|f| Some((self.frame_file(f)?, f.line)));
+        if let Some((p, l)) = self.dbg.exec.clone() { self.open_file(&p, Some((l, 1))) }
+    }
+    fn debug_event(&mut self, e: Ev) {
+        match e {
+            Ev::Status(s) => self.dbg.status = s,
+            Ev::Attached => { self.dbg.attached = true; self.dbg.status = "Running".into() }
+            Ev::Running => { let d = &mut self.dbg; d.paused = false; d.exec = None; d.status = "Running".into(); }
+            Ev::Paused { reason, thread, threads } => {
+                let d = &mut self.dbg;
+                (d.paused, d.status, d.thread, d.threads) = (true, reason, thread, threads);
+                d.kids.clear();
+                self.pane = Some(Pane::Debug);
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Ev::Frames(t, f) => {
+                self.dbg.thread = t;
+                self.dbg.frames = f;
+                self.show_frame(0);
+            }
+            Ev::Vars { frame, vars, watches } => if frame == self.dbg.frame { self.dbg.vars = vars; self.dbg.seen = watches },
+            Ev::Children(o, v) => { self.dbg.kids.insert(o, v); }
+            Ev::Bound(b) => self.dbg.live = b,
+            Ev::Gone { why, bad } => {
+                let d = &mut self.dbg;
+                (d.on, d.attached, d.paused, d.exec) = (None, false, false, None);
+                d.live.clear();
+                d.status = why.clone();
+                if bad { self.notify(why, true) }
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         self.messages();
@@ -774,9 +923,106 @@ impl eframe::App for App {
             }
         }
     }
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { for (_, j) in self.jobs.values() { j.stop() } }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for (_, j) in self.jobs.values() { j.stop() }
+        self.save_breaks();
+        // Let go of the app before leaving, so it is not left frozen at a breakpoint.
+        if let Some(s) = self.dbg.on.take() {
+            s.send(Req::Detach);
+            let end = Instant::now() + Duration::from_secs(2);
+            while let Ok(m) = self.rx.recv_timeout(end.saturating_duration_since(Instant::now())) { if matches!(m, Msg::Debug(t, Ev::Gone { .. }) if t == self.dbg.turn) { break } }
+        }
+    }
 }
 
 impl App {
     pub fn quit(&mut self) { self.quitting = true; self.ctx.send_viewport_cmd(egui::ViewportCommand::Close) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Win { app: App, ctx: egui::Context, t: f64, text: String }
+    impl Win {
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.t += 0.05;
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360.0, 860.0))), time: Some(self.t), events, focused: true, ..Default::default() };
+            let (app, mut f) = (&mut self.app, eframe::Frame::_new_kittest());
+            let mut out = self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut f));
+            fn walk(s: &egui::Shape, t: &mut String) { match s { egui::Shape::Text(x) => { t.push_str(x.galley.text()); t.push('\n') } egui::Shape::Vec(v) => for s in v { walk(s, t) }, _ => {} } }
+            self.text.clear();
+            for s in &out.shapes { walk(&s.shape, &mut self.text) }
+            out.textures_delta.clear();
+        }
+        fn click(&mut self, x: f32, y: f32) {
+            let pos = egui::pos2(x, y);
+            let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: M::NONE };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![b(true)]);
+            self.frame(vec![b(false)]);
+        }
+        fn key(&mut self, key: Key, modifiers: M) { for pressed in [true, false] { self.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]) } }
+        fn until(&mut self, what: &str, f: impl Fn(&Win) -> bool) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !f(self) { assert!(Instant::now() < end, "timed out: {what}\nstatus {}\n{}", self.app.dbg.status, self.text); std::thread::sleep(Duration::from_millis(30)); self.frame(vec![]) }
+        }
+    }
+    /// The whole window against the scratch app. Run with FS_SERIAL, FS_APP and FS_SRC set and HOME pointing at an empty folder.
+    #[test] #[ignore] fn debugging_through_the_window() {
+        let env = |k: &str| std::env::var(k).unwrap();
+        let src = PathBuf::from(env("FS_SRC"));
+        let root = src.ancestors().find(|p| p.join("settings.gradle.kts").is_file()).unwrap().to_path_buf();
+        let ctx = egui::Context::default();
+        let app = App::new(&ctx, Some(root.clone()));
+        let mut w = Win { app, ctx, t: 0.0, text: String::new() };
+        let serial = env("FS_SERIAL");
+        w.until("index", |w| w.app.project.as_ref().is_some_and(|p| !p.index.files.is_empty()));
+        w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
+        w.app.serial = serial.clone();
+        w.app.pane = None;
+        w.app.open_file(&src, Some((19, 1)));
+        for _ in 0..3 { w.frame(vec![]) }
+        // Click down the gutter until line 19 is marked, clearing the others on the way.
+        let hit = |w: &Win| w.app.dbg.breaks.get(&src).cloned().unwrap_or_default();
+        let mut x = 0.0;
+        for try_x in [266.0, 270.0, 276.0, 282.0] { w.click(try_x, 300.0); if !hit(&w).is_empty() { x = try_x; w.click(x, 300.0); break } }
+        assert!(x > 0.0 && hit(&w).is_empty(), "gutter clicks toggle: {:?}", hit(&w));
+        let mut y = 90.0;
+        while !hit(&w).contains(&19) { w.click(x, y); if !hit(&w).contains(&19) { w.click(x, y) } y += 8.0; assert!(y < 800.0, "line 19 not reached"); }
+        assert_eq!(hit(&w).len(), 1);
+        // Marks follow edits, then come back.
+        let was = w.app.buffers[0].text.clone();
+        w.app.buffers[0].text = format!("// one\n// two\n{was}"); w.frame(vec![]); assert!(hit(&w).contains(&21));
+        w.app.buffers[0].text = was; w.frame(vec![]); assert!(hit(&w).contains(&19));
+        // Saved for the next start, outside the project.
+        w.app.breaks_changed();
+        let saved = std::fs::read_to_string(App::breaks_file(&root)).unwrap(); assert!(saved.starts_with("19 "), "{saved}"); assert!(!App::breaks_file(&root).starts_with(&root));
+
+        let adb = w.app.tools.adb().unwrap();
+        w.app.dbg.watches = vec!["user.tags[0]".into()];
+        w.app.start_debug(Target::Launch { adb, serial: serial.clone(), app: env("FS_APP") }, serial, env("FS_APP"));
+        w.until("pause", |w| w.app.dbg.paused && !w.app.dbg.vars.is_empty());
+        w.frame(vec![]);
+        for t in ["Stopped at a breakpoint", "MainActivity.onCreate  MainActivity.kt:19", "savedInstanceState", "\"red\"", "Step over"] { assert!(w.text.contains(t), "missing {t}\n{}", w.text) }
+        assert_eq!(w.app.dbg.exec, Some((src.clone(), 19)));
+        // Open `this`, and find the fields under it.
+        w.app.dbg.open.insert("this".into());
+        w.until("children", |w| w.text.contains("clicks"));
+        w.app.dbg.open.insert("this/user".into());
+        w.until("grandchildren", |w| w.text.contains("\"Ada\""));
+        w.key(Key::F7, M::NONE);
+        w.until("step into", |w| w.app.dbg.paused && w.app.dbg.frames.first().is_some_and(|f| f.method == "greet"));
+        w.key(Key::F8, M::NONE);
+        w.until("step over", |w| w.app.dbg.exec.as_ref().is_some_and(|e| e.1 == 37));
+        w.key(Key::F8, M::SHIFT);
+        w.until("step out", |w| w.app.dbg.exec.as_ref().is_some_and(|e| e.1 == 19));
+        w.key(Key::F9, M::NONE);
+        w.until("resume", |w| w.app.dbg.on.is_some() && !w.app.dbg.paused);
+        assert_eq!(w.app.dbg.exec, None);
+        w.app.debug(Req::Pause);
+        w.until("pause button", |w| w.app.dbg.paused && !w.app.dbg.frames.is_empty());
+        // Quitting while paused must leave the app running, not frozen.
+        eframe::App::on_exit(&mut w.app, None);
+        println!("window test done");
+    }
 }

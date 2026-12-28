@@ -5,6 +5,7 @@ use crate::project::{Index, Problem};
 use crate::syntax::{self, Kind, Lang};
 use eframe::egui::{self, Color32, Event, FontId, Key, Modifiers, Rect, Stroke, pos2, vec2};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -19,9 +20,15 @@ pub struct Buffer {
     pub goto: Option<(usize, usize)>,
     popup: Option<Popup>,
     accepted: bool,
+    /// The text the breakpoints were last lined up with.
+    marked: String,
     /// Highlighted text. The laid-out galley is not kept, because egui may rebuild its font texture at any time.
     job: Option<(u64, LayoutJob)>,
 }
+
+/// Breakpoints of one file, those the running app has accepted, and the line it is stopped at.
+#[derive(Default)]
+pub struct Marks { pub breaks: BTreeSet<usize>, pub live: Option<BTreeSet<usize>>, pub exec: Option<usize>, pub toggled: bool }
 
 pub struct Theme { pub dark: bool, pub size: f32 }
 
@@ -36,6 +43,8 @@ impl Theme {
     }
 }
 
+const BREAK: Color32 = Color32::from_rgb(0xd9, 0x4a, 0x4a);
+
 fn mtime(p: &Path) -> Option<SystemTime> { std::fs::metadata(p).and_then(|m| m.modified()).ok() }
 fn byte(s: &str, ch: usize) -> usize { s.char_indices().nth(ch).map_or(s.len(), |x| x.0) }
 fn chars(s: &str) -> usize { s.chars().count() }
@@ -45,7 +54,7 @@ impl Buffer {
         let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         if len > 5_000_000 { return Err("This file is over 5 MB, too large for the editor.".into()) }
         let text = std::fs::read_to_string(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { "This is a binary file.".into() } else { e.to_string() })?;
-        Ok(Buffer { path: path.into(), lang: Lang::of(path), saved: text.clone(), text, mtime: mtime(path), conflict: false, cursor: 0, sel_from: 0, goto: None, popup: None, accepted: false, job: None })
+        Ok(Buffer { path: path.into(), lang: Lang::of(path), saved: text.clone(), text, mtime: mtime(path), conflict: false, cursor: 0, sel_from: 0, goto: None, popup: None, accepted: false, marked: String::new(), job: None })
     }
     pub fn dirty(&self) -> bool { self.text != self.saved }
     pub fn name(&self) -> String { self.path.file_name().unwrap_or_default().to_string_lossy().into() }
@@ -206,7 +215,7 @@ impl Buffer {
         true
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, th: &Theme, ix: &Index, lib: &Library, problems: &[Problem]) {
+    pub fn show(&mut self, ui: &mut egui::Ui, th: &Theme, ix: &Index, lib: &Library, problems: &[Problem], marks: &mut Marks) {
         let ctx = ui.ctx().clone();
         let id = self.id();
         let font = FontId::monospace(th.size);
@@ -260,11 +269,30 @@ impl Buffer {
         let p = ui.painter().with_clip_rect(clip);
         p.rect_filled(Rect::from_min_size(clip.min, vec2(gutter - 8.0, clip.height())), 0, bg);
         let cur = out.cursor_range.map(|c| out.galley.layout_from_cursor(c.primary).row);
+        if !marks.breaks.is_empty() && self.marked != self.text {
+            if !self.marked.is_empty() { marks.breaks = crate::debug::follow(&marks.breaks, &self.marked, &self.text) }
+            self.marked.clone_from(&self.text);
+        }
+        if matches!(self.lang, Lang::Kotlin | Lang::Java) {
+            let g = ui.interact(Rect::from_min_size(clip.min, vec2(gutter - 8.0, clip.height())), id.with("gutter"), egui::Sense::click());
+            let at = |pos: egui::Pos2| out.galley.rows.iter().position(|r| { let r = r.rect().translate(out.galley_pos.to_vec2()); r.top() <= pos.y && pos.y < r.bottom() });
+            if let Some(i) = g.hover_pos().and_then(at) {
+                let y = out.galley_pos.y + out.galley.rows[i].rect().center().y;
+                p.circle_stroke(pos2(clip.left() + 8.0, y), 4.5, Stroke::new(1.0, BREAK));
+                if g.clicked() { marks.toggled = true; if !marks.breaks.remove(&(i + 1)) { marks.breaks.insert(i + 1); } self.marked.clone_from(&self.text) }
+            }
+        }
         for (i, row) in out.galley.rows.iter().enumerate() {
             let y = out.galley_pos.y + row.rect().center().y;
             if y < clip.top() - 20.0 { continue }
             if y > clip.bottom() + 20.0 { break }
             let prob = problems.iter().filter(|p| p.line == i + 1).max_by_key(|p| p.error);
+            if marks.exec == Some(i + 1) { p.rect_filled(Rect::from_x_y_ranges(clip.x_range(), out.galley_pos.y + row.rect().top()..=out.galley_pos.y + row.rect().bottom()), 0, crate::app::ACCENT.gamma_multiply(0.28)); }
+            if marks.breaks.contains(&(i + 1)) {
+                // Hollow while an attached app has not loaded code for this line.
+                let o = pos2(clip.left() + 8.0, y);
+                if marks.live.as_ref().is_none_or(|l| l.contains(&(i + 1))) { p.circle_filled(o, 5.0, BREAK); } else { p.circle_stroke(o, 4.5, Stroke::new(1.5, BREAK)); }
+            }
             let c = if Some(i) == cur { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
             p.text(pos2(clip.left() + gutter - 18.0, y), egui::Align2::RIGHT_CENTER, i + 1, FontId::monospace(th.size * 0.9), c);
             if let Some(pr) = prob {
@@ -272,7 +300,7 @@ impl Buffer {
                 let left = out.galley_pos.x + row.glyphs.iter().find(|g| !g.chr.is_whitespace()).map_or(0.0, |g| g.pos.x);
                 p.with_clip_rect(Rect::from_min_max(pos2(clip.left() + gutter - 8.0, clip.top()), clip.max))
                     .hline(left..=(out.galley_pos.x + row.rect().right()).max(left + 8.0), out.galley_pos.y + row.rect().bottom(), Stroke::new(1.5, c));
-                p.circle_filled(pos2(clip.left() + 8.0, y), 3.5, c);
+                if !marks.breaks.contains(&(i + 1)) { p.circle_filled(pos2(clip.left() + 8.0, y), 3.5, c); }
                 let hot = Rect::from_min_max(pos2(clip.left(), y - th.size * 0.7), pos2(clip.left() + gutter - 8.0, y + th.size * 0.7));
                 ui.interact(hot, id.with(("problem", i)), egui::Sense::hover()).on_hover_text(&pr.msg);
             }
@@ -324,7 +352,7 @@ mod tests {
     fn buf(name: &str, s: &str) -> (Buffer, egui::Context) {
         let at = chars(&s[..s.find('|').unwrap()]);
         let t = s.replace('|', "");
-        (Buffer { path: name.into(), lang: Lang::of(Path::new(name)), saved: t.clone(), text: t, mtime: None, conflict: false, cursor: at, sel_from: at, goto: None, popup: None, accepted: false, job: None }, egui::Context::default())
+        (Buffer { path: name.into(), lang: Lang::of(Path::new(name)), saved: t.clone(), text: t, mtime: None, conflict: false, cursor: at, sel_from: at, goto: None, popup: None, accepted: false, marked: String::new(), job: None }, egui::Context::default())
     }
     fn at(b: &Buffer) -> String { let mut t = b.text.clone(); t.insert(byte(&t, b.cursor), '|'); t }
     #[test] fn enter_indents() {

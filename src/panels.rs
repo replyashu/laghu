@@ -1,5 +1,6 @@
 //! Side bar, tool panes, palette and dialogs.
 use crate::app::*;
+use crate::debug::{Req, Step, Var};
 use crate::proc::{Cmd, Console};
 use crate::project::{self, fuzzy};
 use crate::syntax::Lang;
@@ -174,6 +175,7 @@ impl App {
             Pane::Sdk => self.sdk_pane(ui),
             Pane::Search => self.search_pane(ui),
             Pane::Apk => self.apk_pane(ui),
+            Pane::Debug => self.debug_pane(ui),
             Pane::Diff => {
                 ui.strong(&self.diff.0);
                 let lines: Vec<&str> = self.diff.1.lines().collect();
@@ -184,6 +186,102 @@ impl App {
                 });
             }
         }
+    }
+
+    fn debug_pane(&mut self, ui: &mut egui::Ui) {
+        let (on, paused, up) = (self.dbg.on.is_some(), self.dbg.paused, self.dbg.attached);
+        ui.horizontal(|ui| {
+            for (t, k, r) in [("Resume", "F9", Req::Resume), ("Step over", "F8", Req::Step(Step::Over)), ("Step into", "F7", Req::Step(Step::Into)), ("Step out", "Shift+F8", Req::Step(Step::Out))] { if ui.add_enabled(paused, egui::Button::new(t)).on_hover_text(k).clicked() { self.debug(r) } }
+            if ui.add_enabled(up && !paused, egui::Button::new("Pause")).clicked() { self.debug(Req::Pause) }
+            ui.separator();
+            if on {
+                if ui.button(if up { "Detach" } else { "Cancel" }).on_hover_text("Leaves the app running").clicked() { self.debug(Req::Detach) }
+                if ui.button("Stop app").clicked() { self.stop_debugged_app() }
+            } else if ui.button("Attach to running app").clicked() { self.attach_debug() }
+            if ui.checkbox(&mut self.dbg.crashes, "Pause on crashes").on_hover_text("Stops where an exception that would end the app is thrown").changed() { let c = self.dbg.crashes; self.debug(Req::Crashes(c)) }
+            if on && !up { ui.spinner(); }
+            ui.label(RichText::new(&self.dbg.status).strong());
+        });
+        ui.separator();
+        if !paused { self.break_table(ui); return }
+        ui.columns(2, |c| {
+            let ui = &mut c[0];
+            let name = self.dbg.threads.iter().find(|t| t.0 == self.dbg.thread).map_or("thread".to_string(), |t| t.1.clone());
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("thread").selected_text(name).width(240.0).show_ui(ui, |ui| for (id, n) in &self.dbg.threads { if ui.selectable_label(*id == self.dbg.thread, n).clicked() { pick = Some(*id) } });
+            if let Some(t) = pick { self.debug(Req::Thread(t)) }
+            let mut go = None;
+            egui::ScrollArea::vertical().id_salt("frames").auto_shrink([false, false]).show(ui, |ui| {
+                if self.dbg.frames.is_empty() { ui.weak("This thread has no code to show."); }
+                for (i, f) in self.dbg.frames.iter().enumerate() {
+                    let mine = self.project.as_ref().is_some_and(|p| p.index.files.iter().any(|x| x.file_name().is_some_and(|n| *n == *f.file)));
+                    let mut t = RichText::new(format!("{}.{}  {}:{}", f.class, f.method, f.file, f.line));
+                    if !mine { t = t.weak() }
+                    if ui.selectable_label(i == self.dbg.frame, t).on_hover_text(&f.pkg).clicked() { go = Some(i) }
+                }
+            });
+            if let Some(i) = go { self.show_frame(i); self.debug(Req::Frame(i)) }
+
+            let ui = &mut c[1];
+            let mut want = vec![];
+            egui::ScrollArea::both().id_salt("vars").auto_shrink([false, false]).show(ui, |ui| {
+                let mut drop = None;
+                for (i, w) in self.dbg.watches.clone().iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").on_hover_text("Remove this watch").clicked() { drop = Some(i) }
+                        match self.dbg.seen.iter().find(|s| &s.0 == w).map(|s| s.1.clone()) {
+                            Some(Ok(v)) => { ui.vertical(|ui| self.var_row(ui, &format!("watch {w}"), &v, 0, &mut want)); }
+                            Some(Err(e)) => { ui.monospace(w); ui.weak(e); }
+                            None => { ui.monospace(w); }
+                        }
+                    });
+                }
+                if let Some(i) = drop { self.dbg.watches.remove(i); let w = self.dbg.watches.clone(); self.debug(Req::Watches(w)) }
+                let r = ui.add(egui::TextEdit::singleline(&mut self.dbg.watch_input).font(egui::TextStyle::Monospace).hint_text("Watch, such as user.tags[0]").desired_width(260.0));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    let w = std::mem::take(&mut self.dbg.watch_input).trim().to_string();
+                    if !w.is_empty() && !self.dbg.watches.contains(&w) { self.dbg.watches.push(w); let w = self.dbg.watches.clone(); self.debug(Req::Watches(w)) }
+                    r.request_focus();
+                }
+                ui.separator();
+                if self.dbg.vars.is_empty() { ui.weak("No variables here."); }
+                for v in self.dbg.vars.clone() { self.var_row(ui, &v.name, &v, 0, &mut want) }
+            });
+            for o in want { self.debug(Req::Expand(o)) }
+        });
+    }
+    /// One variable and, when open, its fields. Nodes stay open between steps because they are remembered by path.
+    fn var_row(&mut self, ui: &mut egui::Ui, path: &str, v: &Var, depth: usize, want: &mut Vec<u64>) {
+        let mut open = v.obj.is_some() && self.dbg.open.contains(path);
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 16.0);
+            if v.obj.is_some() {
+                if ui.add(egui::Button::new(RichText::new(if open { "−" } else { "+" }).monospace()).small()).clicked() { open = !open; if open { self.dbg.open.insert(path.into()); } else { self.dbg.open.remove(path); } }
+            } else { ui.add_space(20.0) }
+            ui.add(egui::Label::new(RichText::new(&v.name).monospace().color(ACCENT)).wrap_mode(egui::TextWrapMode::Extend));
+            if !v.value.is_empty() { ui.add(egui::Label::new(RichText::new(&v.value).monospace()).wrap_mode(egui::TextWrapMode::Extend)); }
+            ui.weak(&v.kind);
+        });
+        if let (true, Some(o)) = (open, v.obj) {
+            match self.dbg.kids.get(&o).cloned() {
+                Some(k) => for c in k { self.var_row(ui, &format!("{path}/{}", c.name), &c, depth + 1, want) },
+                // An empty entry marks the request as sent.
+                None => { self.dbg.kids.insert(o, vec![]); want.push(o) }
+            }
+        }
+    }
+    fn break_table(&mut self, ui: &mut egui::Ui) {
+        let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+        let mut v: Vec<(PathBuf, usize)> = self.dbg.breaks.iter().flat_map(|(p, l)| l.iter().map(move |l| (p.clone(), *l))).collect();
+        v.sort();
+        if v.is_empty() { ui.weak("No breakpoints. Click beside a line number in a Kotlin or Java file to add one."); return }
+        let (mut go, mut drop) = (None, None);
+        egui::ScrollArea::vertical().id_salt("breaks").auto_shrink([false, false]).show(ui, |ui| for (p, l) in &v { ui.horizontal(|ui| {
+            if ui.small_button("×").on_hover_text("Remove this breakpoint").clicked() { drop = Some((p.clone(), *l)) }
+            if ui.link(format!("{}:{l}", rel(p, &root))).clicked() { go = Some((p.clone(), *l)) }
+        }); });
+        if let Some((p, l)) = go { self.open_file(&p, Some((l, 1))) }
+        if let Some((p, l)) = drop { if let Some(s) = self.dbg.breaks.get_mut(&p) { s.remove(&l); if s.is_empty() { self.dbg.breaks.remove(&p); } } self.breaks_changed() }
     }
 
     fn problems_pane(&mut self, ui: &mut egui::Ui) {

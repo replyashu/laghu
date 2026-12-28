@@ -3,6 +3,7 @@ mod apk;
 mod app;
 mod classfile;
 mod complete;
+mod debug;
 mod editor;
 mod layout;
 mod logcat;
