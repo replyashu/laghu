@@ -7,6 +7,7 @@ mod debug;
 mod editor;
 mod layout;
 mod logcat;
+mod lsp;
 mod panels;
 mod proc;
 mod project;

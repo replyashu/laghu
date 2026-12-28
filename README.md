@@ -20,6 +20,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Projects | Open Gradle projects, modules, build types and flavors. New Compose, Kotlin and Java projects |
 | Editor | Kotlin, Java, XML and Gradle highlighting, completion, auto-import, find and replace, comment toggle, auto-indent |
 | Navigation | Go to file, symbol, line and declaration. Find usages (by text), file structure, search and replace in files |
+| Analysis | Optional, with a language server: errors while typing, exact completion with imports, documentation on hover, definitions, usages, rename with a preview, fixes, formatting |
 | Build | Build, bundle, unit tests, lint, dependencies, clean. Errors are listed and underlined in the editor |
 | Run | Install and launch on a phone or emulator, Logcat with level, text and app filters |
 | Debug | Breakpoints in Kotlin and Java, step over, into and out, pause, call stack, threads, variables, watches, pause on crashes, attach to a running app |
@@ -33,8 +34,8 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 - Debugger extras: conditional breakpoints, changing values while paused, running methods from a watch, and C++ code
 - CPU, memory and network profilers
 - Compose preview, and drag-and-drop layout editing
-- Full Kotlin and Java analysis. Completion reads declarations and class files, so it cannot infer every type, and errors appear after a build instead of while typing
-- Safe refactoring, such as renaming a class everywhere
+- Kotlin and Java analysis without a separate download. Until one is installed, completion reads declarations and class files, so it cannot infer every type, and errors appear after a build
+- Refactoring beyond renaming and what a language server offers as a fix
 - Database, network and layout inspectors
 - A full terminal: the command runner does not support programs that take over the screen, such as `vim`
 
@@ -52,7 +53,8 @@ Use Ctrl instead of Cmd on Linux and Windows.
 | Cmd+Shift+O or Cmd+P, Cmd+T, Cmd+L | Go to file, symbol, line |
 | Cmd+B, Cmd+[, Alt+F7 | Declaration, back, usages |
 | Cmd+F, Cmd+Shift+F | Find in file, find in all files |
-| Ctrl+Space, Alt+Enter | Complete, import the name at the cursor |
+| Ctrl+Space, Alt+Enter | Complete, import or fix at the cursor |
+| Shift+F6 | Rename a symbol everywhere |
 | Cmd+/, Cmd+D | Toggle comment, duplicate line |
 
 ## Debugging
@@ -63,13 +65,22 @@ Watches read names, fields and indexes, such as `user.tags[0]`. They never run y
 
 On a Mac keyboard, F7 to F9 need the fn key unless function keys are set as standard.
 
+## Code analysis
+
+Choose Tools, then Code analysis. FerroStudio can use two servers, each optional:
+
+- Kotlin, by JetBrains: a 371 MB download. It is an early version, and parts of it are not open source.
+- Java, by Eclipse: a 51 MB download, open source under EPL 2.0. It needs JDK 25 or newer.
+
+Downloads are checked against their published SHA-256 and kept in FerroStudio's settings folder. A `kotlin-lsp` or `jdtls` already on the PATH works too. Analysis runs the project's Gradle build files, so it is turned on for each project separately. The servers use much more memory than FerroStudio itself.
+
 ## Signing
 
 Signed files go to the module's `release` folder. Passwords are passed to Google's and Java's signing tools through their environment, and are never saved or written to the build log. Only the keystore's location and key name are remembered.
 
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `sign.rs` makes keys and signs releases. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `sign.rs` makes keys and signs releases. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
 
 Three tests need a built sample app, two of them also an emulator, and are skipped by default: `debugs_on_android`, `debugging_through_the_window` and `signing_through_the_window`. Their comments say what to set.
 

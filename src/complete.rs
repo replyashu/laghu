@@ -6,7 +6,9 @@ use regex::Regex;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Item { pub label: String, pub detail: String, pub insert: String, pub import: Option<String> }
+pub struct Item { pub label: String, pub detail: String, pub insert: String, pub import: Option<String>,
+    /// For an entry from a language server: the text to match it by, and the entry as sent.
+    pub remote: Option<Box<(String, crate::lsp::J)>> }
 
 const VIEWS: &[&str] = &["TextView","Button","EditText","ImageView","ImageButton","CheckBox","RadioButton","RadioGroup","Switch","ProgressBar","SeekBar","Spinner","View","Space","LinearLayout","FrameLayout","RelativeLayout","ScrollView","HorizontalScrollView","WebView","androidx.constraintlayout.widget.ConstraintLayout","androidx.recyclerview.widget.RecyclerView","androidx.cardview.widget.CardView","androidx.core.widget.NestedScrollView","androidx.fragment.app.FragmentContainerView","androidx.appcompat.widget.Toolbar","androidx.viewpager2.widget.ViewPager2","com.google.android.material.button.MaterialButton","com.google.android.material.textfield.TextInputLayout","com.google.android.material.textfield.TextInputEditText","com.google.android.material.card.MaterialCardView","com.google.android.material.appbar.MaterialToolbar","com.google.android.material.floatingactionbutton.FloatingActionButton","include","merge"];
 const ATTRS: &[&str] = &["android:id","android:layout_width","android:layout_height","android:layout_margin","android:layout_marginStart","android:layout_marginEnd","android:layout_marginTop","android:layout_marginBottom","android:layout_marginHorizontal","android:layout_marginVertical","android:layout_weight","android:layout_gravity","android:padding","android:paddingStart","android:paddingEnd","android:paddingTop","android:paddingBottom","android:paddingHorizontal","android:paddingVertical","android:gravity","android:orientation","android:text","android:textSize","android:textColor","android:textStyle","android:textAllCaps","android:hint","android:inputType","android:maxLines","android:ellipsize","android:background","android:src","android:scaleType","android:contentDescription","android:visibility","android:enabled","android:clickable","android:focusable","android:onClick","android:elevation","android:alpha","android:minWidth","android:minHeight","android:fitsSystemWindows","android:theme","android:name","android:exported","android:label","android:icon","app:layout_constraintStart_toStartOf","app:layout_constraintStart_toEndOf","app:layout_constraintEnd_toEndOf","app:layout_constraintEnd_toStartOf","app:layout_constraintTop_toTopOf","app:layout_constraintTop_toBottomOf","app:layout_constraintBottom_toBottomOf","app:layout_constraintBottom_toTopOf","app:layout_constraintHorizontal_bias","app:layout_constraintVertical_bias","app:cardCornerRadius","app:cardElevation","tools:text","tools:context"];
@@ -58,7 +60,7 @@ pub fn complete(text: &str, at: usize, lang: Lang, ix: &Index, lib: &Library, ex
     if in_comment_or_string(line) { return vec![] }
     let mut out: Vec<(i32, Item)> = vec![];
     let mut add = |bonus: i32, label: &str, detail: String, import: Option<String>| {
-        if let Some(s) = fuzzy(prefix, label) { out.push((s + bonus, Item { label: label.into(), detail, insert: label.into(), import })) }
+        if let Some(s) = fuzzy(prefix, label) { out.push((s + bonus, Item { label: label.into(), detail, insert: label.into(), import, remote: None })) }
     };
     if let Some(recv) = before.strip_suffix('.') {
         let recv = recv.trim_end_matches(['?', '!']);
@@ -129,7 +131,7 @@ fn in_comment_or_string(line: &str) -> bool {
 fn complete_xml(before: &str, prefix: &str, ix: &Index) -> Vec<Item> {
     let mut out: Vec<(i32, Item)> = vec![];
     let mut add = |label: &str, q: &str, insert: String, detail: &str| {
-        if let Some(s) = fuzzy(q, label) { out.push((s, Item { label: label.into(), detail: detail.into(), insert, import: None })) }
+        if let Some(s) = fuzzy(q, label) { out.push((s, Item { label: label.into(), detail: detail.into(), insert, import: None, remote: None })) }
     };
     let quoted = before.rfind('<').is_some_and(|i| before[i..].matches('"').count() % 2 == 1);
     if quoted {
@@ -177,7 +179,7 @@ pub fn import_edit(text: &str, full: &str, lang: Lang) -> Option<(usize, String)
 
 /// Library names that could satisfy the word under the cursor.
 pub fn import_choices(word: &str, lib: &Library) -> Vec<Item> {
-    let mut v: Vec<Item> = lib.imports.get(word).into_iter().flatten().map(|f| Item { label: word.into(), detail: f.clone(), insert: word.into(), import: Some(f.clone()) }).collect();
+    let mut v: Vec<Item> = lib.imports.get(word).into_iter().flatten().map(|f| Item { label: word.into(), detail: f.clone(), insert: word.into(), import: Some(f.clone()), remote: None }).collect();
     v.sort_by_key(|i| (!i.detail.starts_with("androidx.compose"), !i.detail.starts_with("android"), i.detail.clone()));
     v
 }

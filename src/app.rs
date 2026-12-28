@@ -6,6 +6,7 @@ use crate::proc::{Cmd, Console, Event, Job, JobId};
 use crate::project::{self, Hit, Index, Module, Problem, Symbol};
 use crate::sdk::{self, Device, Package, Tools};
 use crate::templates::Template;
+use crate::lsp::{self, Ask, J, Out};
 use crate::{apk, layout, logcat, sign};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
-    Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>),
+    Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>), Lsp(&'static str, u64, Option<J>),
 }
 
 /// What a running process is for, and what follows if it succeeds.
@@ -38,7 +39,9 @@ pub struct Git { pub branch: String, pub files: Vec<(String, String)>, pub log: 
 pub struct Project { pub root: PathBuf, pub modules: Vec<Module>, pub index: Index, pub indexing: bool, pub git: Option<Git> }
 
 #[derive(Default)]
-pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk: Option<PathBuf>, pub light: bool, pub size: f32, pub keystore: Option<PathBuf>, pub key_alias: String }
+pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk: Option<PathBuf>, pub light: bool, pub size: f32, pub keystore: Option<PathBuf>, pub key_alias: String,
+    /// Projects the person turned code analysis on for. It runs the project's Gradle build, so it is never on by itself.
+    pub analyze: Vec<PathBuf> }
 
 impl Config {
     fn path() -> PathBuf {
@@ -47,11 +50,12 @@ impl Config {
         let base = if cfg!(target_os = "macos") { sdk::home().join("Library/Application Support") } else { std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(sdk::home().join(".config")) };
         base.join("ferrostudio/settings.conf")
     }
+    pub fn dir() -> PathBuf { Self::path().parent().unwrap().into() }
     fn load() -> Config {
         let mut c = Config { size: 13.0, ..Default::default() };
         for l in std::fs::read_to_string(Self::path()).unwrap_or_default().lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
-            match k { "recent" => c.recents.push(v.into()), "sdk" => c.sdk = Some(v.into()), "jdk" => c.jdk = Some(v.into()), "keystore" => c.keystore = Some(v.into()), "key_alias" => c.key_alias = v.into(), "light" => c.light = v == "true", "size" => c.size = v.parse::<f32>().unwrap_or(13.0).clamp(9.0, 28.0), _ => {} }
+            match k { "recent" => c.recents.push(v.into()), "sdk" => c.sdk = Some(v.into()), "jdk" => c.jdk = Some(v.into()), "analyze" => c.analyze.push(v.into()), "keystore" => c.keystore = Some(v.into()), "key_alias" => c.key_alias = v.into(), "light" => c.light = v == "true", "size" => c.size = v.parse::<f32>().unwrap_or(13.0).clamp(9.0, 28.0), _ => {} }
         }
         c
     }
@@ -59,6 +63,7 @@ impl Config {
         let mut s = format!("light={}\nsize={}\n", self.light, self.size);
         if let Some(p) = &self.sdk { s += &format!("sdk={}\n", p.display()) }
         if let Some(p) = &self.jdk { s += &format!("jdk={}\n", p.display()) }
+        for r in &self.analyze { s += &format!("analyze={}\n", r.display()) }
         // Where the signing key is, but never its password.
         if let Some(p) = &self.keystore { s += &format!("keystore={}\nkey_alias={}\n", p.display(), self.key_alias) }
         for r in self.recents.iter().take(10) { s += &format!("recent={}\n", r.display()) }
@@ -76,6 +81,11 @@ pub enum Dialog {
     Quit,
     OpenProject(PathBuf),
     Replace,
+    RenameSymbol { name: String, path: PathBuf, at: usize },
+    Fixes(Vec<J>),
+    /// Edits to look over: file, text before, text after.
+    Edits { title: String, files: Vec<(PathBuf, String, String)>, error: String },
+    Servers,
     Sign { variant: String, bundle: bool, store: PathBuf, alias: String, pass: String, key_pass: String, error: String },
     NewKey { store: PathBuf, alias: String, name: String, org: String, pass: String, again: String, error: String },
 }
@@ -102,6 +112,7 @@ pub struct Debug {
 }
 
 pub struct App {
+    pub lsp: HashMap<&'static str, lsp::Server>, lsp_turn: u64,
     pub dbg: Debug,
     pub ctx: egui::Context, pub tx: Sender<Msg>, rx: Receiver<Msg>, ptx: Sender<Event>, poll: Arc<Mutex<Poll>>,
     pub cfg: Config, pub tools: Tools, pub lib: Library, pub lib_ready: bool,
@@ -132,7 +143,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { dbg: Debug::default(),
+        let mut a = App { dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -220,6 +231,7 @@ impl App {
         if self.buffers.iter().any(Buffer::dirty) { self.dialog = Some(Dialog::OpenProject(root)); return }
         self.save_breaks();
         self.debug(Req::Detach);
+        self.stop_analysis();
         self.buffers.clear();
         self.active = 0;
         self.problems.clear();
@@ -236,6 +248,7 @@ impl App {
         self.project = Some(Project { root, modules, index: Index::default(), indexing: false, git: None });
         self.reindex();
         self.refresh_git();
+        if self.project.as_ref().is_some_and(|p| self.cfg.analyze.contains(&p.root)) { self.start_analysis() }
     }
     pub fn reindex(&mut self) {
         let Some(p) = &mut self.project else { return };
@@ -284,7 +297,7 @@ impl App {
         let (mut wrote, mut ok, mut err) = (false, true, None);
         for b in &mut self.buffers {
             let d = b.dirty();
-            match b.save(false) { Ok(true) => wrote |= d, Ok(false) => { ok = false; err = Some(format!("{} changed on disk. Choose which version to keep.", b.name())) } Err(e) => { ok = false; err = Some(e) } }
+            match b.save(false) { Ok(true) => { wrote |= d; if d && let Some(s) = lang_key(b.lang).and_then(|l| self.lsp.get_mut(l)) { s.sync(&b.path, &b.text, true); s.saved(&b.path) } } Ok(false) => { ok = false; err = Some(format!("{} changed on disk. Choose which version to keep.", b.name())) } Err(e) => { ok = false; err = Some(e) } }
         }
         if let Some(e) = err { self.notify(e, true) }
         if wrote { self.reindex(); self.refresh_git() }
@@ -480,6 +493,7 @@ impl App {
                 Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
                 Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
                 Msg::Debug(t, e) => if t == self.dbg.turn { self.debug_event(e) },
+                Msg::Lsp(l, t, m) => if t == self.lsp_turn { self.lsp_event(l, m) },
                 Msg::Signed(Ok((p, sum))) => {
                     self.build_label = format!("Signed {}", p.file_name().unwrap_or_default().to_string_lossy());
                     self.build.line(format!("Signed: {}", p.display()));
@@ -525,6 +539,10 @@ impl App {
         if let Some(q) = q.filter(|q| !q.is_empty() && !q.contains('\n')) { self.search.query = q; self.search.word = word; self.search.regex = false; self.search.case = word; self.save_all(); self.run_search() }
     }
     fn goto_definition(&mut self) {
+        if self.ask_server(Ask::Definition, "definitionProvider") { return }
+        self.goto_by_name()
+    }
+    fn goto_by_name(&mut self) {
         let (Some(b), Some(p)) = (self.buffers.get(self.active), &self.project) else { return };
         let w = b.word().to_string();
         if w.is_empty() { return }
@@ -566,8 +584,9 @@ impl App {
         if hit(cmd(Key::R)) { self.run_app(false) }
         if hit(cmd(Key::F9)) { self.build_variant(After::Nothing) }
         if hit(cmd(Key::OpenBracket)) { self.go_back() }
-        if hit(Sc::new(M::ALT, Key::F7)) { let w = self.buffers.get(self.active).map(|b| b.word().to_string()); self.find_in_files(w, true) }
-        if hit(Sc::new(M::ALT, Key::Enter)) { self.import_word() }
+        if hit(Sc::new(M::ALT, Key::F7)) { self.usages() }
+        if hit(Sc::new(M::SHIFT, Key::F6)) { self.rename_symbol() }
+        if hit(Sc::new(M::ALT, Key::Enter)) { self.fixes() }
     }
     fn import_word(&mut self) {
         if let Some(b) = self.buffers.get_mut(self.active) { let w = b.word().to_string(); if !b.offer_imports(&self.lib) { self.notify(if self.lib_ready { format!("Nothing to import for {w}.") } else { "Still reading the SDK. Try again in a moment.".into() }, true) } }
@@ -594,7 +613,9 @@ impl App {
                 if item(ui, "Find in files", Some(cmd_shift(Key::F))) { act = Some(Box::new(|a| a.find_in_files(None, false))) }
                 if item(ui, "Toggle comment", Some(cmd(Key::Slash))) { act = Some(Box::new(|a| { let c = a.ctx.clone(); if let Some(b) = a.buffers.get_mut(a.active) { b.toggle_comment(&c) } })) }
                 if item(ui, "Duplicate line", Some(cmd(Key::D))) { act = Some(Box::new(|a| { let c = a.ctx.clone(); if let Some(b) = a.buffers.get_mut(a.active) { b.duplicate_line(&c) } })) }
-                if item(ui, "Import name at cursor", Some(Sc::new(M::ALT, Key::Enter))) { act = Some(Box::new(App::import_word)) }
+                if item(ui, "Import or fix at cursor", Some(Sc::new(M::ALT, Key::Enter))) { act = Some(Box::new(App::fixes)) }
+                if item(ui, "Rename symbol…", Some(Sc::new(M::SHIFT, Key::F6))) { act = Some(Box::new(App::rename_symbol)) }
+                if item(ui, "Format file", None) { act = Some(Box::new(App::format_file)) }
             }));
             ui.add_enabled_ui(has, |ui| ui.menu_button("Go", |ui| {
                 ui.set_min_width(220.0);
@@ -603,7 +624,7 @@ impl App {
                 if item(ui, "Line", Some(cmd(Key::L))) { act = Some(Box::new(|a| a.palette(Pal::Line))) }
                 ui.separator();
                 if item(ui, "Declaration", Some(cmd(Key::B))) { act = Some(Box::new(App::goto_definition)) }
-                if item(ui, "Usages", Some(Sc::new(M::ALT, Key::F7))) { act = Some(Box::new(|a| { let w = a.buffers.get(a.active).map(|b| b.word().to_string()); a.find_in_files(w, true) })) }
+                if item(ui, "Usages", Some(Sc::new(M::ALT, Key::F7))) { act = Some(Box::new(App::usages)) }
                 if item(ui, "Back", Some(cmd(Key::OpenBracket))) { act = Some(Box::new(App::go_back)) }
             }));
             ui.add_enabled_ui(has, |ui| ui.menu_button("Build", |ui| {
@@ -634,6 +655,7 @@ impl App {
             ui.menu_button("Tools", |ui| {
                 if item(ui, "Devices", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Devices))) }
                 if item(ui, "SDK packages", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Sdk))) }
+                if item(ui, "Code analysis…", None) { act = Some(Box::new(|a| a.dialog = Some(Dialog::Servers))) }
                 if item(ui, "Analyze an APK…", None) { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("APK", &["apk"]).pick_file() { a.analyze(f) })) }
             });
             ui.menu_button("View", |ui| {
@@ -678,12 +700,13 @@ impl App {
             let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
-                let n = if p == Pane::Problems && !self.problems.is_empty() { format!("{n} {}", self.problems.len()) } else { n.to_string() };
+                let n = if p == Pane::Problems && !self.all_problems().is_empty() { format!("{n} {}", self.all_problems().len()) } else { n.to_string() };
                 if ui.selectable_label(on, n).clicked() { self.pane = if on { None } else { Some(p) } }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(b) = self.buffers.get(self.active) { let (l, c) = b.line_col(); ui.weak(format!("{l}:{c}")); }
                 if self.project.as_ref().is_some_and(|p| p.indexing) { ui.weak("Indexing"); }
+                if let Some(s) = self.lsp.values().map(|s| s.status()).find(|s| !s.is_empty()) { ui.weak(s); ui.spinner(); }
                 if self.building() { ui.spinner(); }
                 let bad = self.build_label.contains("failed");
                 let mut t = RichText::new(&self.build_label);
@@ -761,7 +784,10 @@ impl App {
                 }
             });
         }
-        let probs: Vec<Problem> = self.problems.iter().filter(|p| p.file == b.path).cloned().collect();
+        let server = lang_key(b.lang).and_then(|l| self.lsp.get_mut(l));
+        // While a server is reading the file, its errors replace those of the last build.
+        let live = server.as_ref().is_some_and(|s| s.ready);
+        let probs: Vec<Problem> = if live { server.as_ref().unwrap().problems(&b.path) } else { self.problems.iter().filter(|p| p.file == b.path).cloned().collect() };
         let path = b.path.clone();
         let mut marks = Marks {
             breaks: self.dbg.breaks.get(&path).cloned().unwrap_or_default(), toggled: false,
@@ -769,6 +795,14 @@ impl App {
             exec: self.dbg.exec.as_ref().filter(|e| e.0 == path).map(|e| e.1),
         };
         egui::CentralPanel::no_frame().show(ui, |ui| b.show(ui, &th, ix, &self.lib, &probs, &mut marks));
+        if let Some(s) = server {
+            if s.sync(&b.path, &b.text, false) { self.ctx.request_repaint_after(Duration::from_millis(120)) }
+            if std::mem::take(&mut b.ask) && s.can("completionProvider") { let at = b.cursor_byte(); s.query(Ask::Complete { path: b.path.clone(), at }, &b.path, &b.text, at) }
+            if let Some(at) = b.hover.take() && s.can("hoverProvider") { s.query(Ask::Hover(b.path.clone(), at), &b.path, &b.text, at) }
+            if let Some((line, raw)) = b.picked.take() { s.resolve(&b.path, line, raw) }
+        }
+        let open: Vec<PathBuf> = self.buffers.iter().map(|b| b.path.clone()).collect();
+        for s in self.lsp.values_mut() { s.keep(|p| open.iter().any(|o| o == p)) }
         let (toggled, now) = (marks.toggled, marks.breaks);
         if now.is_empty() { self.dbg.breaks.remove(&path); } else if self.dbg.breaks.get(&path) != Some(&now) { self.dbg.breaks.insert(path, now); }
         if toggled { self.breaks_changed() }
@@ -811,6 +845,104 @@ impl App {
             let m: Vec<_> = re.find_iter(&b.text).map(|m| m.range()).collect();
             let next = if step > 0 { m.iter().find(|r| r.start >= at).or(m.first()) } else { m.iter().rev().find(|r| r.end < at).or(m.last()) };
             if let Some(r) = next.cloned() { b.select(&ctx, r); f.focus = false }
+        }
+    }
+}
+
+fn lang_key(l: crate::syntax::Lang) -> Option<&'static str> { match l { crate::syntax::Lang::Kotlin => Some("kotlin"), crate::syntax::Lang::Java => Some("java"), _ => None } }
+
+// ---- Code analysis through language servers ----
+impl App {
+    pub fn start_analysis(&mut self) {
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
+        self.stop_analysis();
+        for k in &lsp::KINDS {
+            let Some(c) = lsp::command(k.lang, &self.tools, &root) else { continue };
+            let (tx, ctx, turn, lang) = (self.tx.clone(), self.ctx.clone(), self.lsp_turn, k.lang);
+            match lsp::Server::start(&c, &root, lang, move |m| { let _ = tx.send(Msg::Lsp(lang, turn, m)); ctx.request_repaint(); }) { Ok(s) => { self.lsp.insert(lang, s); } Err(e) => self.notify(e, true) }
+        }
+    }
+    pub fn stop_analysis(&mut self) { self.lsp_turn += 1; for (_, mut s) in self.lsp.drain() { s.stop() } }
+    /// The last build's problems, or a server's for the files it has read.
+    pub fn all_problems(&self) -> Vec<Problem> {
+        let live: Vec<Problem> = self.lsp.values().flat_map(|s| s.all_problems()).collect();
+        self.problems.iter().filter(|p| !live.iter().any(|l| l.file == p.file && l.line == p.line)).cloned().chain(live.iter().cloned()).collect()
+    }
+    /// Asks the server of the open file. False means there is none that can answer.
+    fn ask_server(&mut self, a: Ask, cap: &str) -> bool {
+        let Some(b) = self.buffers.get(self.active) else { return false };
+        let Some(s) = lang_key(b.lang).and_then(|l| self.lsp.get_mut(l)).filter(|s| s.can(cap)) else { return false };
+        s.query(a, &b.path, &b.text, b.cursor_byte());
+        true
+    }
+    fn usages(&mut self) { if !self.ask_server(Ask::References, "referencesProvider") { let w = self.buffers.get(self.active).map(|b| b.word().to_string()); self.find_in_files(w, true) } }
+    fn fixes(&mut self) { if !self.ask_server(Ask::Actions, "codeActionProvider") { self.import_word() } }
+    fn format_file(&mut self) { let Some(p) = self.buffers.get(self.active).map(|b| b.path.clone()) else { return }; if !self.ask_server(Ask::Format(p), "documentFormattingProvider") { self.notify("Formatting needs code analysis. Turn it on under Tools, Code analysis.", true) } }
+    fn rename_symbol(&mut self) {
+        let Some(b) = self.buffers.get(self.active) else { return };
+        let can = lang_key(b.lang).and_then(|l| self.lsp.get(l)).is_some_and(|s| s.can("renameProvider"));
+        if !can { self.notify("Renaming everywhere needs code analysis. Turn it on under Tools, Code analysis.", true); return }
+        let w = b.word().to_string();
+        if !w.is_empty() { self.dialog = Some(Dialog::RenameSymbol { name: w, path: b.path.clone(), at: b.cursor_byte() }) }
+    }
+    pub fn send_rename(&mut self, name: String, path: &Path, at: usize) {
+        if let Some(b) = self.buffers.iter().find(|b| b.path == path) && let Some(s) = lang_key(b.lang).and_then(|l| self.lsp.get_mut(l)) { s.query(Ask::Rename(name), path, &b.text, at) }
+    }
+    pub fn run_fix(&mut self, a: J) {
+        let Some(l) = self.buffers.get(self.active).and_then(|b| lang_key(b.lang)) else { return };
+        if let Some(e) = self.lsp.get_mut(l).and_then(|s| s.run_action(a)) { self.apply_now(&e) }
+    }
+    /// Works out what an edit does, without doing it. Only files of this project may change.
+    fn plan(&self, e: &J) -> Result<Vec<(PathBuf, String, String)>, String> {
+        let root = &self.project.as_ref().ok_or("No project is open.")?.root;
+        lsp::files(e).into_iter().map(|(p, edits)| {
+            if !p.starts_with(root) || p.components().any(|c| c.as_os_str() == "..") { return Err(format!("This change reaches outside the project: {}", p.display())) }
+            let old = self.text_of(&p)?;
+            let new = lsp::apply(&old, &edits);
+            Ok((p, old, new))
+        }).filter(|r| r.as_ref().map_or(true, |f| f.1 != f.2)).collect()
+    }
+    fn text_of(&self, p: &Path) -> Result<String, String> { match self.buffers.iter().find(|b| b.path == p) { Some(b) => Ok(b.text.clone()), None => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display())) } }
+    /// Carries out a plan if nothing changed since. Open files are edited in the editor, others on disk.
+    pub fn carry_out(&mut self, files: &[(PathBuf, String, String)]) -> Result<(), String> {
+        for (p, old, _) in files { if self.text_of(p)? != *old { return Err(format!("{} changed in the meantime. Nothing was edited.", p.file_name().unwrap_or_default().to_string_lossy())) } }
+        for (p, _, new) in files { match self.buffers.iter_mut().find(|b| &b.path == p) { Some(b) => b.text.clone_from(new), None => std::fs::write(p, new).map_err(|e| format!("{}: {e}", p.display()))? } }
+        self.reindex();
+        self.refresh_git();
+        Ok(())
+    }
+    fn apply_now(&mut self, e: &J) {
+        match self.plan(e) {
+            // One file is a normal edit. More than one is worth a look first.
+            Ok(f) if f.len() > 1 => self.dialog = Some(Dialog::Edits { title: "Apply this change?".into(), files: f, error: String::new() }),
+            Ok(f) => if let Err(e) = self.carry_out(&f) { self.notify(e, true) },
+            Err(e) => self.notify(e, true),
+        }
+    }
+    fn lsp_event(&mut self, lang: &'static str, m: Option<J>) {
+        let Some(m) = m else { self.lsp.remove(lang); self.notify("Code analysis stopped. The built-in completion still works.", true); return };
+        let Some(s) = self.lsp.get_mut(lang) else { return };
+        for o in s.handle(m) {
+            match o {
+                Out::Ready => {}
+                Out::Items(p, at, v) => {
+                    let empty = Index::default();
+                    let ix = self.project.as_ref().map_or(&empty, |p| &p.index);
+                    if let Some(b) = self.buffers.iter_mut().find(|b| b.path == p) { b.offer(at, v, ix, &self.lib) }
+                }
+                Out::Extra(p, line, e) => { let c = self.ctx.clone(); if let Some(b) = self.buffers.iter_mut().find(|b| b.path == p) { b.extra(&c, line, &e) } }
+                Out::Hover(p, at, t) => if let Some(b) = self.buffers.iter_mut().find(|b| b.path == p) { b.tell(at, t) },
+                Out::Goto(v) => match v.into_iter().next() { Some((p, l, c)) => self.open_file(&p, Some((l, c))), None => self.goto_by_name() },
+                Out::Refs(v) => {
+                    let mut cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+                    let hits: Vec<Hit> = v.into_iter().map(|(p, l, _)| { let t = cache.entry(p.clone()).or_insert_with(|| self.text_of(&p).unwrap_or_default().lines().map(String::from).collect()); let text = t.get(l - 1).map_or(String::new(), |s| s.trim().into()); Hit { file: p, line: l, text } }).collect();
+                    if hits.is_empty() { self.notify("No usages found.", false) } else { self.search.query.clear(); self.search.turn += 1; self.search.busy = false; self.search.hits = hits; self.pane = Some(Pane::Search) }
+                }
+                Out::Preview(title, e) => match self.plan(&e) { Ok(f) if f.is_empty() => self.notify("Nothing to rename there.", true), Ok(files) => self.dialog = Some(Dialog::Edits { title, files, error: String::new() }), Err(e) => self.notify(e, true) },
+                Out::Edit(e) => self.apply_now(&e),
+                Out::Actions(v) => if v.is_empty() { self.import_word() } else { self.dialog = Some(Dialog::Fixes(v)) },
+                Out::Failed(e) => self.notify(e, true),
+            }
         }
     }
 }
@@ -955,6 +1087,7 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for (_, j) in self.jobs.values() { j.stop() }
+        self.lsp.clear();
         self.save_breaks();
         // Let go of the app before leaving, so it is not left frozen at a breakpoint.
         if let Some(s) = self.dbg.on.take() {
@@ -1086,5 +1219,110 @@ mod tests {
         // Quitting while paused must leave the app running, not frozen.
         eframe::App::on_exit(&mut w.app, None);
         println!("window test done");
+    }
+
+    /// A stand-in language server that answers over a socket pair, so the client is tested without a download.
+    #[cfg(unix)]
+    fn stand_in(s: std::os::unix::net::UnixStream) {
+        use crate::lsp::{J, obj};
+        use std::io::{BufRead, BufReader, Read, Write};
+        let (mut r, mut w) = (BufReader::new(s.try_clone().unwrap()), s);
+        let mut text = String::new();
+        let at = |t: &str, what: &str| { let i = t.find(what).unwrap_or(0); obj([("start", lsp::pos(t, i)), ("end", lsp::pos(t, i + what.len()))]) };
+        let mut send = move |j: J| { let mut o = String::new(); j.write(&mut o); write!(w, "Content-Length: {}\r\n\r\n{o}", o.len()).unwrap() };
+        loop {
+            let mut n = 0;
+            loop { let mut l = String::new(); if r.read_line(&mut l).unwrap_or(0) == 0 { return } if l == "\r\n" { break } if let Some(v) = l.strip_prefix("Content-Length: ") { n = v.trim().parse().unwrap() } }
+            let mut b = vec![0; n];
+            r.read_exact(&mut b).unwrap();
+            let m = J::parse(std::str::from_utf8(&b).unwrap()).unwrap();
+            let p = m.at("params");
+            let u = p.at("textDocument.uri").clone();
+            let edit = |a: J, new: &str| obj([("range", a), ("newText", new.into())]);
+            let whole = |u: &J, e: Vec<J>| obj([("changes", J::Obj(vec![(u.str().into(), J::Arr(e))]))]);
+            let reply = match m.at("method").str() {
+                "initialize" => obj([("capabilities", ["completionProvider.", "hoverProvider", "definitionProvider", "referencesProvider", "renameProvider", "codeActionProvider"].iter().fold(J::Obj(vec![]), |j, k| { let J::Obj(mut v) = j else { unreachable!() }; v.push(if let Some(k) = k.strip_suffix('.') { (k.into(), obj([("resolveProvider", true.into())])) } else { (k.to_string(), true.into()) }); J::Obj(v) }))]),
+                "initialized" => { send(obj([("jsonrpc", "2.0".into()), ("id", 900.into()), ("method", "workspace/configuration".into()), ("params", obj([("items", J::Arr(vec![J::Null]))]))])); continue }
+                "textDocument/didOpen" | "textDocument/didChange" => {
+                    let t = p.at("textDocument.text").str();
+                    text = if t.is_empty() { p.at("contentChanges").arr()[0].at("text").str().into() } else { t.into() };
+                    let d = if text.contains("oops") { vec![obj([("range", at(&text, "oops")), ("severity", 1.into()), ("message", "Unresolved reference: oops".into())])] } else { vec![] };
+                    send(obj([("jsonrpc", "2.0".into()), ("method", "textDocument/publishDiagnostics".into()), ("params", obj([("uri", u), ("diagnostics", J::Arr(d))]))]));
+                    continue
+                }
+                "textDocument/completion" => obj([("isIncomplete", false.into()), ("items", J::Arr(vec![obj([("label", "remoteThing".into()), ("detail", "from the server".into())]), obj([("label", "zebra".into())])]))]),
+                "completionItem/resolve" => obj([("label", "remoteThing".into()), ("additionalTextEdits", J::Arr(vec![edit(obj([("start", obj([("line", 1.into()), ("character", 0.into())])), ("end", obj([("line", 1.into()), ("character", 0.into())]))]), "import far.remoteThing\n")]))]),
+                "textDocument/hover" => obj([("contents", obj([("kind", "markdown".into()), ("value", "```kotlin\nval greeting: String\n```".into())]))]),
+                "textDocument/references" => J::Arr(vec![obj([("uri", u), ("range", at(&text, "done"))])]),
+                "textDocument/rename" => whole(&u, vec![edit(at(&text, "val done"), "val finished"), edit(at(&text, "= done"), "= finished")]),
+                "textDocument/codeAction" => { assert_eq!(p.at("context.diagnostics").arr().len(), 1); J::Arr(vec![obj([("title", "Remove oops".into()), ("edit", whole(&u, vec![edit(at(&text, "oops"), "")]))]), obj([("title", "Reach out".into()), ("edit", whole(&"file:///etc/hosts".into(), vec![edit(at(&text, "p"), "x")]))])]) }
+                _ => continue,
+            };
+            send(obj([("jsonrpc", "2.0".into()), ("id", m.at("id").clone()), ("result", reply)]));
+        }
+    }
+    #[cfg(unix)]
+    #[test] fn code_analysis_through_the_window() {
+        let root = std::env::temp_dir().join(format!("fs-lsp-{}", std::process::id())).canonicalize().unwrap_or_else(|_| { let d = std::env::temp_dir().join(format!("fs-lsp-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); d.canonicalize().unwrap() });
+        let f = root.join("A.kt");
+        std::fs::write(&f, "package a\n\nfun main() {\n    val done = 1\n    val x = done\n    \n}\n").unwrap();
+        let mut w = open(&root);
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || stand_in(b));
+        let (tx, turn) = (w.app.tx.clone(), w.app.lsp_turn);
+        w.app.lsp.insert("kotlin", lsp::Server::over(a.try_clone().unwrap(), a, &root, "kotlin", move |m| { let _ = tx.send(Msg::Lsp("kotlin", turn, m)); }));
+        w.app.open_file(&f, Some((6, 5)));
+        w.until("ready", |w| w.app.lsp["kotlin"].ready);
+        // Typing: an error appears, with completions from the server.
+        for c in "oops".chars() { w.frame(vec![egui::Event::Text(c.into())]) }
+        w.until("live error", |w| w.app.all_problems().iter().any(|p| p.line == 6 && p.msg.contains("oops")));
+        w.app.fixes();
+        w.until("fixes", |w| matches!(w.app.dialog, Some(Dialog::Fixes(_))));
+        w.frame(vec![]);
+        let Some(Dialog::Fixes(v)) = w.app.dialog.take() else { unreachable!() };
+        w.app.run_fix(v[1].clone());
+        assert!(w.app.note.as_ref().unwrap().0.contains("outside the project"));
+        w.app.run_fix(v[0].clone());
+        assert!(!w.app.buffers[0].text.contains("oops"));
+        w.until("error gone", |w| w.app.all_problems().is_empty());
+        w.app.open_file(&f, Some((6, 5)));
+        w.frame(vec![]);
+        for c in "remo".chars() { w.frame(vec![egui::Event::Text(c.into())]) }
+        w.until("completion", |w| w.text.contains("from the server"));
+        w.key(Key::Enter, M::NONE);
+        w.until("import", |w| w.app.buffers[0].text.contains("import far.remoteThing"));
+        assert_eq!(w.app.buffers[0].text, "package a\nimport far.remoteThing\n\nfun main() {\n    val done = 1\n    val x = done\n    remoteThing\n}\n");
+        assert_eq!(w.app.buffers[0].line_col(), (7, 16));
+        // Hover.
+        let (x, y) = w.spots.iter().find(|s| s.0.contains("fun main")).map(|s| (s.1.x, s.1.y)).unwrap();
+        let mut seen = false;
+        'o: for dy in [-40.0, -20.0, 0.0, 10.0] { for dx in [-40.0, -20.0] { w.frame(vec![egui::Event::PointerMoved(egui::pos2(x + dx, y + dy))]); for _ in 0..25 { std::thread::sleep(Duration::from_millis(5)); w.frame(vec![]) } if w.text.contains("val greeting: String") { seen = true; break 'o } } }
+        assert!(seen, "{}", w.text);
+        w.app.usages();
+        w.until("usages", |w| w.app.search.hits.len() == 1);
+        assert_eq!((w.app.search.hits[0].line, w.app.search.hits[0].text.as_str()), (5, "val done = 1"));
+        // Rename: nothing changes before Apply, and a later edit blocks it.
+        w.app.open_file(&f, Some((5, 10)));
+        w.frame(vec![]);
+        w.app.rename_symbol();
+        for _ in 0..3 { w.frame(vec![]) }
+        let (x, y) = w.find("Preview"); w.click(x, y);
+        w.until("preview", |w| matches!(w.app.dialog, Some(Dialog::Edits { .. })));
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(w.text.contains("+ val finished = 1") && w.app.buffers[0].text.contains("val done"), "{}", w.text);
+        let was = w.app.buffers[0].text.clone();
+        w.app.buffers[0].text.push(' ');
+        let (x, y) = w.find("Apply"); w.click(x, y); w.frame(vec![]);
+        assert!(w.text.contains("changed in the meantime") && !w.app.buffers[0].text.contains("finished"));
+        w.app.buffers[0].text = was;
+        for _ in 0..3 { w.frame(vec![]) }
+        let (x, y) = w.find("Apply"); w.click(x, y);
+        assert!(w.app.buffers[0].text.contains("val finished = 1\n    val x = finished"));
+        assert!(std::fs::read_to_string(&f).unwrap().contains("val done"), "only the editor changes until it is saved");
+        w.app.dialog = Some(Dialog::Servers);
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(w.text.contains("Download (51 MB)") && w.text.contains("Running") && w.text.contains("Analyze this project"), "{}", w.text);
+        w.app.stop_analysis();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

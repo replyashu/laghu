@@ -1,6 +1,7 @@
 //! One open file and its editor widget.
 use crate::complete::{self, Item};
 use crate::classfile::Library;
+use crate::lsp::{self, J};
 use crate::project::{Index, Problem};
 use crate::syntax::{self, Kind, Lang};
 use eframe::egui::{self, Color32, Event, FontId, Key, Modifiers, Rect, Stroke, pos2, vec2};
@@ -22,6 +23,11 @@ pub struct Buffer {
     accepted: bool,
     /// The text the breakpoints were last lined up with.
     marked: String,
+    /// Set when a language server should be asked for completions, or for the documentation at a byte offset.
+    pub ask: bool, ask_open: bool, pub hover: Option<usize>,
+    /// An accepted entry whose imports the server still has to look up, with its line.
+    pub picked: Option<(usize, J)>,
+    remote: (usize, Vec<Item>), tip: Option<(usize, String)>, rest: Option<usize>,
     /// Highlighted text. The laid-out galley is not kept, because egui may rebuild its font texture at any time.
     job: Option<(u64, LayoutJob)>,
 }
@@ -54,7 +60,7 @@ impl Buffer {
         let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         if len > 5_000_000 { return Err("This file is over 5 MB, too large for the editor.".into()) }
         let text = std::fs::read_to_string(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { "This is a binary file.".into() } else { e.to_string() })?;
-        Ok(Buffer { path: path.into(), lang: Lang::of(path), saved: text.clone(), text, mtime: mtime(path), conflict: false, cursor: 0, sel_from: 0, goto: None, popup: None, accepted: false, marked: String::new(), job: None })
+        Ok(Buffer { path: path.into(), lang: Lang::of(path), saved: text.clone(), text, mtime: mtime(path), conflict: false, cursor: 0, sel_from: 0, goto: None, popup: None, accepted: false, marked: String::new(), ask: false, ask_open: false, hover: None, picked: None, remote: (0, vec![]), tip: None, rest: None, job: None })
     }
     pub fn dirty(&self) -> bool { self.text != self.saved }
     pub fn name(&self) -> String { self.path.file_name().unwrap_or_default().to_string_lossy().into() }
@@ -121,6 +127,19 @@ impl Buffer {
         let at = byte(&self.text, self.cursor);
         let start = complete::word_start(&self.text, at);
         let end = if self.word() == item.label { start + item.label.len() } else { at };
+        if let Some(raw) = item.remote.as_ref().map(|r| r.1.clone()) {
+            // The server may replace more than the word, such as a whole dotted name.
+            let from = [raw.at("textEdit.range.start"), raw.at("textEdit.insert.start")].into_iter().find(|p| p.some()).map_or(start, |p| lsp::offset(&self.text, p)).min(at);
+            let line = self.text[..from].matches('\n').count();
+            let mut insert = item.insert.clone();
+            if insert.ends_with("()") && self.text[end..].starts_with('(') { insert.truncate(insert.len() - 2) }
+            self.text.replace_range(from..end.max(from), &insert);
+            let c = chars(&self.text[..from + insert.len()]);
+            self.set_cursor(ctx, c, c);
+            let more = lsp::above(&raw, line);
+            if raw.at("additionalTextEdits").arr().is_empty() { self.picked = Some((line, raw)) } else { self.extra(ctx, line, &more) }
+            return;
+        }
         self.text.replace_range(start..end, &item.insert);
         let mut c = start + item.insert.len();
         if item.insert.ends_with("=\"\"") { c -= 1 }
@@ -132,6 +151,26 @@ impl Buffer {
         self.set_cursor(ctx, c, c);
     }
 
+    /// Adds edits above `line`, such as an import, and keeps the cursor on its text.
+    pub fn extra(&mut self, ctx: &egui::Context, line: usize, edits: &[J]) {
+        if edits.is_empty() || self.line_col().0 <= line { return }
+        let before = chars(&self.text);
+        self.text = lsp::apply(&self.text, edits);
+        let c = (self.cursor + chars(&self.text)).saturating_sub(before);
+        self.set_cursor(ctx, c, c);
+    }
+    pub fn cursor_byte(&self) -> usize { byte(&self.text, self.cursor) }
+    /// Takes completions the server found for byte offset `at`, unless the person has moved on.
+    pub fn offer(&mut self, at: usize, items: Vec<Item>, ix: &Index, lib: &Library) {
+        let now = self.cursor_byte();
+        if at > now || !self.text.is_char_boundary(at) || complete::word_start(&self.text, at) != complete::word_start(&self.text, now) || self.accepted || (self.popup.is_none() && !self.ask_open) { return }
+        let picked = self.popup.as_ref().filter(|p| p.sel > 0).map(|p| p.items[p.sel].label.clone());
+        self.remote = (complete::word_start(&self.text, at), items);
+        self.suggest(ix, lib, true);
+        self.ask = false;
+        if let (Some(l), Some(p)) = (picked, &mut self.popup) { p.sel = p.items.iter().position(|i| i.label == l).unwrap_or(0) }
+    }
+    pub fn tell(&mut self, at: usize, text: String) { if self.rest == Some(at) { self.tip = Some((at, text)) } }
     fn lines_selected(&self) -> std::ops::Range<usize> {
         let (a, b) = (byte(&self.text, self.cursor.min(self.sel_from)), byte(&self.text, self.cursor.max(self.sel_from)));
         let s = self.text[..a].rfind('\n').map_or(0, |i| i + 1);
@@ -188,7 +227,7 @@ impl Buffer {
     fn keys(&mut self, ui: &egui::Ui, ctx: &egui::Context) -> bool {
         let hit = |m, k| ui.input_mut(|i| i.consume_key(m, k));
         if let Some(p) = &mut self.popup {
-            if hit(Modifiers::NONE, Key::Escape) { self.popup = None; return false }
+            if hit(Modifiers::NONE, Key::Escape) { self.popup = None; self.ask_open = false; return false }
             if hit(Modifiers::NONE, Key::ArrowDown) { p.sel = (p.sel + 1) % p.items.len(); return false }
             if hit(Modifiers::NONE, Key::ArrowUp) { p.sel = (p.sel + p.items.len() - 1) % p.items.len(); return false }
             if hit(Modifiers::NONE, Key::Enter) || hit(Modifiers::NONE, Key::Tab) { self.accept(ctx); return true }
@@ -264,6 +303,26 @@ impl Buffer {
         }).inner;
         if let Some(r) = out.cursor_range { (self.sel_from, self.cursor) = (r.secondary.index.0, r.primary.index.0) }
         let changed = typed || self.text.len() != before || out.response.changed();
+        if changed { self.ask_open = false; if self.remote.0 != complete::word_start(&self.text, byte(&self.text, self.cursor)) { self.remote.1.clear() } }
+        // Resting the pointer on a word asks for its documentation, and shows errors on its line.
+        let still = ui.input(|i| i.pointer.time_since_last_movement()) > 0.45;
+        let over = out.response.hover_pos().filter(|p| p.x > clip.left() + gutter && self.popup.is_none());
+        if let (true, Some(m)) = (still, over) {
+            let c = out.galley.cursor_from_pos(m - out.galley_pos);
+            let row = out.galley.layout_from_cursor(c).row;
+            let on_text = out.galley.rows.get(row).is_some_and(|r| { let r = r.rect().translate(out.galley_pos.to_vec2()); r.contains(m) });
+            let at = byte(&self.text, c.index.0);
+            if on_text && self.rest.is_none() { self.rest = Some(at); if !complete::word_at(&self.text, at).is_empty() { self.hover = Some(at) } }
+            let mut t: Vec<&str> = problems.iter().filter(|p| on_text && p.line == row + 1).map(|p| p.msg.as_str()).collect();
+            if let Some((a, s)) = &self.tip && self.rest == Some(*a) { t.push(s) }
+            if !t.is_empty() {
+                let t = t.join("\n\n");
+                egui::Area::new(id.with("tip")).order(egui::Order::Tooltip).interactable(false).fixed_pos(m + vec2(10.0, 16.0)).constrain_to(ctx.content_rect()).show(&ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| { ui.set_max_width(560.0); ui.label(egui::RichText::new(t).monospace()); }));
+            }
+        } else {
+            (self.rest, self.tip) = (None, None);
+            if over.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(480)) }
+        }
 
         // Gutter, current line and problem marks are painted over the scrolled text.
         let p = ui.painter().with_clip_rect(clip);
@@ -341,7 +400,16 @@ impl Buffer {
     }
 
     fn suggest(&mut self, ix: &Index, lib: &Library, explicit: bool) {
-        let items = complete::complete(&self.text, byte(&self.text, self.cursor), self.lang, ix, lib, explicit);
+        let at = self.cursor_byte();
+        let start = complete::word_start(&self.text, at);
+        let mut items = vec![];
+        if self.remote.0 == start {
+            let mut v: Vec<(i32, &Item)> = self.remote.1.iter().filter_map(|i| Some((crate::project::fuzzy(&self.text[start..at], &i.remote.as_ref()?.0)?, i))).collect();
+            v.sort_by_key(|x| -x.0);
+            items = v.into_iter().take(60).map(|x| x.1.clone()).collect();
+        }
+        if items.is_empty() { items = complete::complete(&self.text, at, self.lang, ix, lib, explicit) }
+        (self.ask, self.ask_open) = (true, true);
         self.popup = (!items.is_empty()).then_some(Popup { items, sel: 0 });
     }
 }
@@ -352,7 +420,7 @@ mod tests {
     fn buf(name: &str, s: &str) -> (Buffer, egui::Context) {
         let at = chars(&s[..s.find('|').unwrap()]);
         let t = s.replace('|', "");
-        (Buffer { path: name.into(), lang: Lang::of(Path::new(name)), saved: t.clone(), text: t, mtime: None, conflict: false, cursor: at, sel_from: at, goto: None, popup: None, accepted: false, marked: String::new(), job: None }, egui::Context::default())
+        (Buffer { path: name.into(), lang: Lang::of(Path::new(name)), saved: t.clone(), text: t, mtime: None, conflict: false, cursor: at, sel_from: at, goto: None, popup: None, accepted: false, marked: String::new(), ask: false, ask_open: false, hover: None, picked: None, remote: (0, vec![]), tip: None, rest: None, job: None }, egui::Context::default())
     }
     fn at(b: &Buffer) -> String { let mut t = b.text.clone(); t.insert(byte(&t, b.cursor), '|'); t }
     #[test] fn enter_indents() {
@@ -371,7 +439,7 @@ mod tests {
     #[test] fn duplicates() { let (mut b, c) = buf("a.kt", "a\nb|\nc"); b.duplicate_line(&c); assert_eq!(at(&b), "a\nb\nb|\nc"); }
     #[test] fn accepting_adds_the_import() {
         let (mut b, c) = buf("a.kt", "package p\n\nval t: TextV|");
-        b.popup = Some(Popup { sel: 0, items: vec![Item { label: "TextView".into(), detail: String::new(), insert: "TextView".into(), import: Some("android.widget.TextView".into()) }] });
+        b.popup = Some(Popup { sel: 0, items: vec![Item { label: "TextView".into(), detail: String::new(), insert: "TextView".into(), import: Some("android.widget.TextView".into()), remote: None }] });
         b.accept(&c);
         assert_eq!(at(&b), "package p\n\nimport android.widget.TextView\n\nval t: TextView|");
     }

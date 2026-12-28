@@ -5,7 +5,7 @@ use crate::proc::{Cmd, Console};
 use crate::project::{self, fuzzy};
 use crate::syntax::Lang;
 use crate::templates::{self, Template};
-use crate::{apk, logcat, sdk, sign};
+use crate::{apk, logcat, lsp, sdk, sign};
 use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, vec2};
 use std::path::{Path, PathBuf};
 
@@ -286,9 +286,10 @@ impl App {
 
     fn problems_pane(&mut self, ui: &mut egui::Ui) {
         let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
-        if self.problems.is_empty() { ui.weak("No problems from the last build."); return }
+        let list = self.all_problems();
+        if list.is_empty() { ui.weak("No problems from the last build."); return }
         let mut go = None;
-        egui::ScrollArea::both().id_salt("problems").auto_shrink([false, false]).show(ui, |ui| for p in &self.problems {
+        egui::ScrollArea::both().id_salt("problems").auto_shrink([false, false]).show(ui, |ui| for p in &list {
             let c = if p.error { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
             let r = ui.horizontal(|ui| {
                 ui.label(RichText::new(if p.error { "Error" } else { "Warning" }).color(c));
@@ -558,6 +559,72 @@ impl App {
                             let dir = parent.join(name.replace(' ', ""));
                             match templates::create(&dir, name.trim(), pkg, *kind, self.tools.sdk.as_deref()) { Ok(()) => { keep = false; self.open_project(dir) } Err(e) => *error = e }
                         }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::Servers => {
+                    ui.heading("Code analysis");
+                    ui.label("Shows errors while you type, and makes completion, usages, rename and fixes exact. It uses separate programs, which take much more memory than FerroStudio itself.");
+                    let root = self.project.as_ref().map(|p| p.root.clone());
+                    let working = self.jobs.values().any(|(w, _)| matches!(w, Work::Sdk { .. }));
+                    let mut any = false;
+                    for k in &lsp::KINDS { ui.group(|ui| {
+                        ui.set_width(420.0);
+                        let have = lsp::command(k.lang, &self.tools, root.as_deref().unwrap_or(Path::new("/"))).is_some();
+                        any |= have;
+                        ui.horizontal(|ui| {
+                            ui.strong(k.name);
+                            if self.lsp.get(k.lang).is_some_and(|s| s.ready) { ui.weak("Running"); } else if have { ui.weak("Installed"); }
+                            else if !cfg!(windows) && ui.add_enabled(!working, egui::Button::new(format!("Download ({} MB)", k.mb))).clicked() { self.sdk_job(Cmd::new("/bin/sh", &["-c", &lsp::install_script(k.lang)]), false); keep = false }
+                        });
+                        ui.weak(k.note);
+                    }); }
+                    if working { ui.weak("A download is running. See the SDK panel."); }
+                    if let Some(root) = root {
+                        let mut on = self.cfg.analyze.contains(&root);
+                        if ui.add_enabled(any || on, egui::Checkbox::new(&mut on, "Analyze this project")).changed() {
+                            self.cfg.analyze.retain(|r| r != &root);
+                            if on { self.cfg.analyze.push(root); self.start_analysis() } else { self.stop_analysis() }
+                            self.cfg.save();
+                        }
+                        ui.weak("This runs the project's Gradle build files, so turn it on only for projects you trust.");
+                    }
+                    if ui.button("Close").clicked() { keep = false }
+                }
+                Dialog::RenameSymbol { name, path, at } => {
+                    ui.heading("Rename everywhere");
+                    ui.weak("You will see every change before it is made.");
+                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    if !r.has_focus() && !enter { r.request_focus() }
+                    let ok = !name.trim().is_empty() && name.trim().chars().all(|c| c.is_alphanumeric() || c == '_') && !name.trim().starts_with(|c: char| c.is_ascii_digit());
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(ok, egui::Button::new("Preview")).clicked() || (enter && ok) { let n = name.trim().to_string(); self.send_rename(n, path, *at); keep = false }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::Fixes(v) => {
+                    ui.heading("Fixes");
+                    let mut pick = None;
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| for (i, a) in v.iter().enumerate() { if ui.add(egui::Button::new(a.at("title").str()).frame(false)).clicked() || (enter && i == 0) { pick.get_or_insert(i); } });
+                    if let Some(i) = pick { self.run_fix(v[i].clone()); keep = false }
+                    if ui.button("Cancel").clicked() { keep = false }
+                }
+                Dialog::Edits { title, files, error } => {
+                    ui.heading(title.as_str());
+                    let n = files.len();
+                    ui.weak(format!("{n} file{}. Open files are changed in the editor, the others on disk.", if n == 1 { "" } else { "s" }));
+                    egui::ScrollArea::both().max_height(380.0).show(ui, |ui| for (p, old, new) in files.iter() {
+                        ui.strong(p.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(p.display().to_string());
+                        if old.lines().count() == new.lines().count() {
+                            for (i, (a, b)) in old.lines().zip(new.lines()).enumerate().filter(|x| x.1.0 != x.1.1).take(200) {
+                                ui.add(egui::Label::new(RichText::new(format!("{:>4} − {}", i + 1, a.trim())).monospace().color(ui.visuals().error_fg_color)).wrap_mode(egui::TextWrapMode::Extend));
+                                ui.add(egui::Label::new(RichText::new(format!("     + {}", b.trim())).monospace().color(Color32::from_rgb(0x7d, 0xa8, 0x5c))).wrap_mode(egui::TextWrapMode::Extend));
+                            }
+                        } else { ui.weak(format!("{} lines become {}", old.lines().count(), new.lines().count())); }
+                    });
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() { match self.carry_out(files) { Ok(()) => keep = false, Err(e) => *error = e } }
                         if ui.button("Cancel").clicked() { keep = false }
                     });
                 }
