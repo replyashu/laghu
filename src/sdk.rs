@@ -23,20 +23,9 @@ impl Tools {
         let is_sdk = |p: &PathBuf| ["platform-tools", "platforms", "cmdline-tools"].iter().any(|d| p.join(d).is_dir());
         let sdk = [sdk, env("ANDROID_HOME"), env("ANDROID_SDK_ROOT"), Some(default_sdk()), Some("/opt/homebrew/share/android-commandlinetools".into())]
             .into_iter().flatten().find(is_sdk);
-        let mut jdks: Vec<PathBuf> = [jdk, env("JAVA_HOME")].into_iter().flatten().collect();
-        if cfg!(target_os = "macos") {
-            if let Ok(o) = Cmd::new("/usr/libexec/java_home", &["-v", "17+"]).output() { jdks.push(o.trim().into()) }
-            jdks.push("/Applications/Android Studio.app/Contents/jbr/Contents/Home".into());
-            for v in ["openjdk@21", "openjdk@17", "openjdk"] {
-                for p in ["/opt/homebrew/opt", "/usr/local/opt"] { jdks.push(Path::new(p).join(v).join("libexec/openjdk.jdk/Contents/Home")) }
-            }
-        }
-        for d in ["/usr/lib/jvm", "C:/Program Files/Java", "C:/Program Files/Eclipse Adoptium"] {
-            let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect();
-            v.sort();
-            jdks.extend(v.into_iter().rev());
-        }
-        Tools { sdk, jdk: jdks.into_iter().find(|j| j.join("bin").join(exe("java")).is_file()) }
+        let java = |j: &PathBuf| j.join("bin").join(exe("java")).is_file();
+        let jdk = [jdk, env("JAVA_HOME")].into_iter().flatten().find(java).or_else(|| crate::jdk::general(&crate::jdk::installed()).map(|j| j.home));
+        Tools { sdk, jdk }
     }
     fn tool(&self, rel: &str) -> Option<PathBuf> { self.sdk.as_ref().map(|s| s.join(rel)).filter(|p| p.is_file()) }
     pub fn adb(&self) -> Option<PathBuf> { self.tool(&exe("platform-tools/adb")) }
@@ -63,17 +52,6 @@ impl Tools {
     }
 }
 
-/// A long-term JDK that every current Gradle runs on: 21, else 17, else 25.
-pub fn gradle_jdk() -> Option<PathBuf> {
-    let mut v: Vec<PathBuf> = vec![];
-    if let Some(j) = std::env::var_os("JAVA_HOME") { v.push(j.into()) }
-    for d in ["/Library/Java/JavaVirtualMachines".into(), home().join("Library/Java/JavaVirtualMachines"), home().join(".sdkman/candidates/java"), home().join(".jdks"), "/usr/lib/jvm".into(), "/opt/homebrew/opt".into(), "C:/Program Files/Java".into(), "C:/Program Files/Eclipse Adoptium".into(), PathBuf::from("/Applications")] {
-        for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); v.extend([p.join("Contents/Home"), p.join("Contents/jbr/Contents/Home"), p.join("libexec/openjdk.jdk/Contents/Home"), p]) }
-    }
-    let major = |p: &PathBuf| std::fs::read_to_string(p.join("release")).ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("JAVA_VERSION=\"")?.split(['.', '"', '-', '+']).next()?.parse::<u32>().ok()));
-    let v: Vec<(u32, PathBuf)> = v.into_iter().filter(|p| p.join("bin").join(exe("javac")).is_file()).filter_map(|p| Some((major(&p)?, p))).collect();
-    [21, 17, 25].iter().find_map(|n| v.iter().find(|x| x.0 == *n).map(|x| x.1.clone()))
-}
 pub fn adb(adb: &Path, serial: &str, args: &[&str]) -> Cmd {
     let mut a = vec!["-s", serial];
     a.extend(args);

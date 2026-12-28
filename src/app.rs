@@ -11,7 +11,7 @@ use crate::lsp::{self, Ask, J, Out};
 use crate::inspect::{self, At};
 use crate::design::{self, Edit};
 use crate::git::{self, Commit, Git, Keep};
-use crate::{apk, deps, layout, logcat, preview, profile, res, sign, testing, vector};
+use crate::{apk, deps, jdk, layout, logcat, preview, profile, res, sign, testing, vector};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -60,7 +60,9 @@ pub struct Project { pub root: PathBuf, pub modules: Vec<Module>, pub index: Ind
 #[derive(Default)]
 pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk: Option<PathBuf>, pub light: bool, pub size: f32, pub keystore: Option<PathBuf>, pub key_alias: String,
     /// Projects the person turned code analysis on for. It runs the project's Gradle build, so it is never on by itself.
-    pub analyze: Vec<PathBuf> }
+    pub analyze: Vec<PathBuf>,
+    /// The JDK picked for single projects.
+    pub java_for: HashMap<PathBuf, PathBuf> }
 
 impl Config {
     fn path() -> PathBuf {
@@ -92,7 +94,7 @@ impl Config {
         let mut c = Config { size: 13.0, ..Default::default() };
         for l in std::fs::read_to_string(Self::path()).unwrap_or_default().lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
-            match k { "recent" => c.recents.push(v.into()), "sdk" => c.sdk = Some(v.into()), "jdk" => c.jdk = Some(v.into()), "analyze" => c.analyze.push(v.into()), "keystore" => c.keystore = Some(v.into()), "key_alias" => c.key_alias = v.into(), "light" => c.light = v == "true", "size" => c.size = v.parse::<f32>().unwrap_or(13.0).clamp(9.0, 28.0), _ => {} }
+            match k { "recent" => c.recents.push(v.into()), "sdk" => c.sdk = Some(v.into()), "jdk" => c.jdk = Some(v.into()), "analyze" => c.analyze.push(v.into()), "java_for" => { if let Some((r, j)) = v.split_once('\t') { c.java_for.insert(r.into(), j.into()); } } "keystore" => c.keystore = Some(v.into()), "key_alias" => c.key_alias = v.into(), "light" => c.light = v == "true", "size" => c.size = v.parse::<f32>().unwrap_or(13.0).clamp(9.0, 28.0), _ => {} }
         }
         c
     }
@@ -101,6 +103,7 @@ impl Config {
         if let Some(p) = &self.sdk { s += &format!("sdk={}\n", p.display()) }
         if let Some(p) = &self.jdk { s += &format!("jdk={}\n", p.display()) }
         for r in &self.analyze { s += &format!("analyze={}\n", r.display()) }
+        for (r, j) in &self.java_for { s += &format!("java_for={}\t{}\n", r.display(), j.display()) }
         // Where the signing key is, but never its password.
         if let Some(p) = &self.keystore { s += &format!("keystore={}\nkey_alias={}\n", p.display(), self.key_alias) }
         for r in self.recents.iter().take(10) { s += &format!("recent={}\n", r.display()) }
@@ -206,6 +209,8 @@ pub struct App {
     pub devices: Vec<Device>, pub avds: Vec<String>, pub packages: Result<Vec<Package>, String>, pub packages_busy: bool, pub sdk_filter: String,
     pub jobs: HashMap<JobId, (Work, Job)>, next_job: JobId,
     pub build: Console, pub build_label: String, build_start: Instant, pub problems: Vec<Problem>,
+    /// The Java for the open project, the installed ones, and what the last build said about it.
+    pub java: jdk::Choice, java_args: Vec<String>, pub jdks: Vec<jdk::Jdk>, pub java_trouble: Option<jdk::Choice>, java_watch: jdk::Watch,
     pub term: Console, pub term_input: String, #[cfg_attr(unix, allow(dead_code))] pub term_past: Vec<String>, pub sdk_out: Console, pub sdk_input: String,
     pub log: Log, pub search: Search, pub find: Find, pub palette: Option<Palette>, pub dialog: Option<Dialog>,
     pub open_dirs: HashSet<PathBuf>, pub dirs: HashMap<PathBuf, Vec<(PathBuf, bool)>>,
@@ -231,7 +236,7 @@ impl App {
         let mut a = App { res: Resources::default(), tests: Tests::default(), history: History::default(), shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
-            jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
+            jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![], java: Default::default(), java_args: vec![], jdks: vec![], java_trouble: None, java_watch: Default::default(),
             term: Console::default(), term_input: String::new(), term_past: vec![], sdk_out: Console::default(), sdk_input: String::new(),
             log: Log { all: VecDeque::new(), view: vec![], min: 0, text: String::new(), mine: true, pids: vec![], follow: true, key: String::new(), partial: String::new() },
             search: Search::default(), find: Find::default(), palette: None, dialog: None, open_dirs: HashSet::new(), dirs: HashMap::new(), apk: None, diff: Default::default(), commit_msg: String::new(), commit_pick: HashSet::new(),
@@ -307,10 +312,32 @@ impl App {
     }
     pub fn redetect(&mut self) {
         self.tools = Tools::detect(self.cfg.sdk.clone(), self.cfg.jdk.clone());
+        self.pick_java();
         self.poll.lock().unwrap().adb = self.tools.adb();
         self.refresh_avds();
         self.load_library();
     }
+
+    /// Chooses the Java for the open project. Every tool that runs for it gets the same one.
+    pub fn pick_java(&mut self) {
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
+        self.jdks = jdk::installed();
+        let needs = jdk::Needs::read(&root, &jdk::gradle_home());
+        self.java = jdk::choose(&needs, &self.jdks, self.cfg.java_for.get(&root).map(|p| p.as_path()), self.cfg.jdk.as_deref());
+        self.java_args = jdk::args(&self.java, &needs, &self.jdks, &Config::dir().join("kotlin"));
+        if let Some(j) = &self.java.jdk { self.tools.jdk = Some(j.home.clone()) }
+    }
+    /// Uses a JDK for the open project from now on, or goes back to choosing it automatically.
+    pub fn use_java(&mut self, home: Option<PathBuf>) {
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
+        match home { Some(h) => self.cfg.java_for.insert(root, h), None => self.cfg.java_for.remove(&root) };
+        self.cfg.save();
+        self.java_trouble = None;
+        self.pick_java();
+        if let Some(j) = &self.java.jdk { self.notify(format!("This project now uses Java {}.", j.version), false) }
+    }
+    /// What to tell the person about Java: an error from the last build, or a warning about the next one.
+    pub fn java_note(&self) -> Option<&jdk::Choice> { self.java_trouble.as_ref().or(Some(&self.java).filter(|c| c.warn.is_some())) }
 
     pub fn open_project(&mut self, root: PathBuf) {
         if self.buffers.iter().any(Buffer::dirty) { self.dialog = Some(Dialog::OpenProject(root)); return }
@@ -335,6 +362,8 @@ impl App {
         self.cfg.save();
         self.load_breaks(&root);
         self.project = Some(Project { root, modules, index: Index::default(), indexing: false, git: None });
+        self.java_trouble = None;
+        self.pick_java();
         self.reindex();
         self.refresh_git();
         if self.project.as_ref().is_some_and(|p| self.cfg.analyze.contains(&p.root)) { self.start_analysis() }
@@ -438,15 +467,25 @@ impl App {
         let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
         if self.building() { self.notify("A build is already running.", true); return }
         if !self.save_all() { return }
-        if self.tools.jdk.is_none() { self.notify("No JDK found. Gradle needs JDK 17 or newer. Set its folder in the SDK panel.", true); self.pane = Some(Pane::Sdk); return }
+        // Read again, because the versions in the project may have changed.
+        (self.java_trouble, self.java_watch) = (None, Default::default());
+        self.pick_java();
+        if self.java.jdk.is_none() { self.notify(self.java.warn.clone().unwrap_or("No JDK was found.".into()), true); self.pane = Some(Pane::Problems); return }
         self.build.clear();
         self.problems.clear();
         self.pane = Some(Pane::Build);
+        let (shown, mut java) = (args, self.java_args.clone());
+        // Tests get daemons of their own, so they never share one with the person's builds.
+        if cfg!(test) { java.push(format!("-Dorg.gradle.daemon.registry.base={}", std::env::temp_dir().join("laghu-test-daemons").display())) }
+        let args: Vec<&str> = java.iter().map(String::as_str).chain(args.iter().copied()).collect();
+        let args = &args[..];
         let mut c = self.tools.env(project::gradle(&root, args));
         // Without this Gradle would test on every connected device.
         if let After::Tests { run, .. } = &after && let Some(s) = &run.serial { c = c.env("ANDROID_SERIAL", s) }
-        self.build.line(format!("$ gradle {}", args.join(" ")));
-        self.build_label = format!("Running {}", args.join(" "));
+        self.build.line(format!("$ gradle {}", shown.join(" ")));
+        if let Some(j) = &self.java.jdk { self.build.line(format!("Java {}: {}", j.version, self.java.why)) }
+        if let Some(w) = self.java.warn.clone() { self.build.line(format!("Warning: {w}")); self.notify(w, true) }
+        self.build_label = format!("Running {}", shown.join(" "));
         self.build_start = Instant::now();
         self.spawn(Work::Build(after), c);
     }
@@ -508,7 +547,8 @@ impl App {
                     if matches!(after, After::Preview { .. }) { (self.shown.busy, self.shown.error) = (false, "The build failed, so there is no new picture.".into()) }
                     let n = self.problems.iter().filter(|p| p.error).count();
                     self.build_label = if n > 0 { format!("Build failed with {n} error{} in {secs:.1}s", if n == 1 { "" } else { "s" }) } else { format!("Build failed in {secs:.1}s") };
-                    if n > 0 { self.pane = Some(Pane::Problems) }
+                    if let Some(m) = self.java_trouble.as_ref().and_then(|c| c.warn.as_ref()) { self.build_label = format!("Build failed: {}", m.trim_end_matches('.')) }
+                    if n > 0 || self.java_trouble.is_some() { self.pane = Some(Pane::Problems) }
                     return;
                 }
                 self.build_label = format!("Build finished in {secs:.1}s");
@@ -589,7 +629,7 @@ impl App {
                 Msg::Proc(Event::Out(id, t)) => match self.jobs.get(&id).map(|j| &j.0) {
                     Some(Work::Build(_) | Work::Install { .. } | Work::Launch) => {
                         let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
-                        for l in self.build.feed(&t) { if let Some(p) = project::problem(&l, &root) && !self.problems.contains(&p) { self.problems.push(p) } }
+                        for l in self.build.feed(&t) { if let Some(t) = self.java_watch.line(&l) && self.java_trouble.is_none() { self.java_trouble = Some(jdk::explain(&t, &jdk::Needs::read(&root, &jdk::gradle_home()), &self.jdks, &self.java)) } if let Some(p) = project::problem(&l, &root) && !self.problems.contains(&p) { self.problems.push(p) } }
                     }
                     Some(Work::Profile) => { for l in self.prof.out.feed(&t) { self.prof.live.line(&l); } self.prof.out.clear_done() }
                     Some(Work::Terminal) => { self.term.feed(&t); }
@@ -875,7 +915,8 @@ impl App {
             let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Tests, "Tests"), (Pane::Resources, "Resources"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::History, "History"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
-                let n = if p == Pane::Problems && !self.all_problems().is_empty() { format!("{n} {}", self.all_problems().len()) } else { n.to_string() };
+                let count = if p == Pane::Problems { self.all_problems().len() + self.java_note().is_some() as usize } else { 0 };
+                let n = if count > 0 { format!("{n} {count}") } else { n.to_string() };
                 if ui.selectable_label(on, n).clicked() { self.pane = if on { None } else { Some(p) }; if p == Pane::History && !on { self.show_history(None) } if p == Pane::Resources && !on { self.load_strings() } }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2781,6 +2822,79 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Bundles, signed builds and retries all get the chosen Java, and a bare version number as the reason is explained.
+    #[cfg(unix)]
+    #[test] fn every_build_gets_the_chosen_java() {
+        let root = std::env::temp_dir().join(format!("laghu-java-{}", std::process::id()));
+        let put = |f: &str, s: &str| { let p = root.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, s).unwrap() };
+        put("settings.gradle", "include ':app'\n");
+        put("build.gradle", "plugins {\n id 'com.android.application' version '8.3.0' apply false\n id 'org.jetbrains.kotlin.android' version '1.9.21' apply false\n}\n");
+        put("app/build.gradle", "plugins { id 'com.android.application' }\nandroid { defaultConfig { applicationId 'a.b' } }\n");
+        put("gradle/wrapper/gradle-wrapper.properties", "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.6-bin.zip\n");
+        // Stands in for Gradle: shows what it was given, and fails the way kapt does on a Java that is too new.
+        put("gradlew", "echo \"ARGS $*\"\necho \"HOME $JAVA_HOME\"\ncat <<'END'\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':app:kaptReleaseKotlin'.\n> Error while evaluating property 'javacOptions' of task ':app:kaptReleaseKotlin'.\n   > Failed to calculate the value of task ':app:kaptReleaseKotlin' property 'javacOptions'.\n      > 25.0.1\n\nEND\nexit 1\n");
+        let mut w = open(&root);
+        let Some(java) = w.app.java.jdk.clone().filter(|j| (17..=21).contains(&j.major)) else { eprintln!("no JDK from 17 to 21, skipped"); std::fs::remove_dir_all(&root).unwrap(); return };
+        let check = |w: &mut Win, task: &str, java: &jdk::Jdk| {
+            w.until("the build", |w| !w.app.building());
+            let line = |p: &str| w.app.build.lines.iter().find(|l| l.starts_with(p)).cloned().unwrap_or_default();
+            assert!(line("ARGS").contains(&format!("-Dorg.gradle.java.home={}", java.home.display())) && line("ARGS").ends_with(task), "{}", line("ARGS"));
+            assert!(line("ARGS").contains("-Dorg.gradle.daemon.registry.base="), "tests must keep to their own daemons");
+            assert_eq!(line("HOME"), format!("HOME {}", java.home.display()));
+            assert!(line("Java ").starts_with(&format!("Java {}:", java.version)));
+        };
+        w.app.variant = "release".into();
+        // Twice, because a retry must not fall back to another Java.
+        for _ in 0..2 {
+            let t = w.app.task_name("bundle");
+            w.app.gradle(&[&t], After::Nothing);
+            check(&mut w, ":app:bundleRelease", &java);
+            assert!(w.app.build_label.contains(&format!("although Java {} was chosen", java.version)), "{}", w.app.build_label);
+        }
+        let k = sign::Key { store: root.join("k.jks"), pass: "secret-pw-1".into(), alias: "upload".into(), key_pass: String::new() };
+        sign::create(&w.app.tools, &k, "Ada", "").unwrap();
+        for (bundle, task) in [(true, ":app:bundleRelease"), (false, ":app:assembleRelease")] {
+            w.app.dialog = Some(Dialog::Sign { variant: "release".into(), bundle, store: k.store.clone(), alias: k.alias.clone(), pass: k.pass.clone(), key_pass: String::new(), error: String::new() });
+            for _ in 0..3 { w.frame(vec![]) }
+            let (x, y) = w.find("Build and sign"); w.click(x, y);
+            check(&mut w, task, &java);
+        }
+        // With the newer Java picked, the same failure offers the one that fits.
+        if let Some(new) = w.app.jdks.iter().find(|j| j.major == 25).cloned() {
+            w.app.use_java(Some(new.home.clone()));
+            w.app.gradle(&[":app:bundleRelease"], After::Nothing);
+            check(&mut w, ":app:bundleRelease", &new);
+            assert_eq!(w.app.build_label, "Build failed: Java 25 is too new for Kotlin 1.9.21");
+            for _ in 0..3 { w.frame(vec![]) }
+            let button = format!("Use Java {} for this project", w.app.java_note().unwrap().better.as_ref().unwrap().version);
+            let (x, y) = w.find(&button); w.click(x, y);
+            assert!(w.app.java_note().is_none() && w.app.java.jdk.as_ref().unwrap().major < 22);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// A project whose Kotlin is too old for the picked Java fails with a clear line, and builds after one click. Run with LAGHU_SRC and LAGHU_JDK (the newer JDK) set.
+    #[test] #[ignore] fn building_with_the_wrong_java() {
+        let src = PathBuf::from(std::env::var("LAGHU_SRC").unwrap());
+        let root = src.ancestors().find(|p| p.join("gradlew").is_file()).unwrap().to_path_buf();
+        let mut w = open(&root);
+        w.app.use_java(None);
+        println!("automatic: {:?}", w.app.java);
+        assert!(w.app.java.warn.is_none() && w.app.java.tell, "{:?}", w.app.java);
+        w.app.use_java(Some(std::env::var("LAGHU_JDK").unwrap().into()));
+        w.app.gradle(&["clean", ":app:assembleDebug", "--offline"], After::Nothing);
+        w.until("the first build", |w| !w.app.building());
+        println!("label: {}\n{}", w.app.build_label, w.app.build.lines.iter().filter(|l| l.contains("Java")).take(8).cloned().collect::<Vec<_>>().join("\n"));
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(w.app.build_label.starts_with("Build failed: Java") && w.text.contains("is too new for Kotlin"), "{}\n{}", w.app.build_label, w.text);
+        let button = format!("Use Java {} for this project", w.app.java.better.as_ref().unwrap().version);
+        let (x, y) = w.find(&button); w.click(x, y);
+        assert!(w.app.java.warn.is_none() && w.app.java_trouble.is_none(), "{:?}", w.app.java);
+        w.app.gradle(&["clean", ":app:assembleDebug", "--offline"], After::Nothing);
+        w.until("the second build", |w| !w.app.building());
+        println!("label: {}\n{}", w.app.build_label, w.app.build.lines.iter().filter(|l| l.starts_with("Java") || l.contains("BUILD")).cloned().collect::<Vec<_>>().join("\n"));
+        assert!(w.app.build_label.starts_with("Build finished"), "{}", w.app.build.lines.join("\n"));
+        assert!(!w.app.build.lines.iter().any(|l| l.contains("IllegalArgumentException")));
+    }
     #[test] fn settings_from_the_old_name_are_taken_over() {
         let root = std::env::temp_dir().join(format!("laghu-move-{}", std::process::id()));
         let (old, new) = (root.join("ferrostudio"), root.join("laghu"));

@@ -29,7 +29,7 @@ You need Rust 1.95 or newer.
 
 The macOS script leaves only the app behind. Running `cargo build` or `cargo test` yourself creates a large `target` folder, which `cargo clean` removes.
 
-Building Android apps also needs a JDK (17 or newer) and an Android SDK. Laghu finds existing copies, including the JDK inside Android Studio. If there is no SDK, the SDK panel can download one on macOS and Linux.
+Building Android apps also needs a JDK (17 or newer) and an Android SDK. Laghu finds existing copies, including the JDK inside Android Studio. It picks the Java version for each project from the project's Gradle, Android plugin and Kotlin versions. You can see and change it in the SDK panel, or run `laghu doctor PROJECT`. If there is no SDK, the SDK panel can download one on macOS and Linux.
 
 ## What works
 
@@ -39,7 +39,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. Laghu f
 | Editor | Kotlin, Java, XML and Gradle highlighting, completion, auto-import, find and replace, comment toggle, auto-indent, folding, several cursors at once, formatting of XML and JSON |
 | Navigation | Go to file, symbol, line and declaration. Find usages (by text), file structure, search and replace in files |
 | Analysis | Optional, with a language server: errors while typing, exact completion with imports, documentation on hover, definitions, usages, rename with a preview, fixes, formatting |
-| Build | Build, bundle, unit tests, lint, dependencies, clean. Errors are listed and underlined in the editor |
+| Build | Build, bundle, unit tests, lint, dependencies, clean. A Java version that fits the project, chosen for you. Errors are listed and underlined in the editor |
 | Run | Install and launch on a phone or emulator, Logcat with level, text and app filters |
 | Debug | Breakpoints in Kotlin and Java, step over, into and out, pause, call stack, threads, variables, watches, pause on crashes, attach to a running app |
 | Profile | Live CPU, memory and network graphs, CPU recording with a flame chart, memory dumps that name leaked activities and what keeps them. Recording and dumps need a debug build |
@@ -104,7 +104,7 @@ On a Mac keyboard, F7 to F9 need the fn key unless function keys are set as stan
 Choose Tools, then Code analysis. Laghu can use two servers, each optional:
 
 - Kotlin, by JetBrains: a 371 MB download that takes 1.1 GB on disk, and about 2 GB of memory while it runs. It is an early version, and parts of it are not open source.
-- Java, by Eclipse: a 51 MB download, open source under EPL 2.0, and about 1 GB of memory while it runs. It needs JDK 25 or newer. It also uses JDK 21, 17 or 25 to read the Gradle project, if one is installed.
+- Java, by Eclipse: a 51 MB download, open source under EPL 2.0, and about 1 GB of memory while it runs. It needs JDK 25 or newer. It reads the Gradle project with the same Java that builds it.
 
 Downloads are checked against their published SHA-256 and kept in Laghu's settings folder. The Kotlin server also keeps an index in the system's cache folder, under JetBrains/IntelliJServer. A `kotlin-lsp` or `jdtls` already on the PATH works too. Analysis runs the project's Gradle build files, so it is turned on for each project separately.
 
@@ -116,7 +116,7 @@ Signed files go to the module's `release` folder. Passwords are passed to Google
 
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor, with `fold.rs`, `carets.rs` for several cursors and `format.rs`. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `layout.rs` draws XML layouts and `design.rs` edits them. `git.rs` reads branches, history and conflicts, and `testing.rs` finds tests and reads their results. `res.rs` edits translations and `vector.rs` converts and draws vector pictures. `deps.rs` edits dependencies and the manifest. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor, with `fold.rs`, `carets.rs` for several cursors and `format.rs`. `project.rs` reads Gradle files and indexes symbols, `jdk.rs` picks the Java version, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `layout.rs` draws XML layouts and `design.rs` edits them. `git.rs` reads branches, history and conflicts, and `testing.rs` finds tests and reads their results. `res.rs` edits translations and `vector.rs` converts and draws vector pictures. `deps.rs` edits dependencies and the manifest. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `templates.rs` holds the new-project files and their version numbers.
 
 Some tests need a built sample app, an emulator, a language server or the network, and are skipped by default. They are marked `#[ignore]`, and their comments say what to set.
 

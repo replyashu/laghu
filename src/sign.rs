@@ -17,11 +17,18 @@ fn s(p: &Path) -> String { p.display().to_string() }
 fn tidy(e: String) -> String {
     let l = e.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("at ") && !l.starts_with("Warning")).find(|l| l.contains("rror") || l.contains("xception")).or(e.lines().next()).unwrap_or("It failed without a message.");
     if l.contains("password was incorrect") || l.contains("password verification failed") { return "That password does not open this keystore.".into() }
+    if l.contains("not ASCII") { return "This Java only takes passwords made of plain letters, digits and signs. Use such a password, or install Java 25.".into() }
     l.trim_start_matches("keytool error: ").trim_start_matches("jarsigner error: ").trim_start_matches("java.lang.Exception: ").into()
+}
+/// Java before 25 or so only takes plain ASCII passwords, so any other password gets the newest JDK.
+fn suited(t: &Tools, pass: &str) -> Tools {
+    let new = if pass.is_ascii() { None } else { crate::jdk::installed().pop().filter(|j| j.major >= 25) };
+    Tools { jdk: new.map(|j| j.home).or(t.jdk.clone()), ..t.clone() }
 }
 fn escape(v: &str) -> String { v.trim().chars().flat_map(|c| if ",+\"\\<>;=#".contains(c) { vec!['\\', c] } else { vec![c] }).collect() }
 
 pub fn create(t: &Tools, k: &Key, name: &str, org: &str) -> Result<(), String> {
+    let t = &suited(t, &k.pass);
     if k.store.exists() { return Err("A file with that name already exists. Pick another name, so no key is lost.".into()) }
     if k.pass.chars().count() < 6 { return Err("Use at least 6 characters in the password.".into()) }
     if k.alias.trim().is_empty() || name.trim().is_empty() { return Err("Enter a key name and your name.".into()) }
@@ -31,6 +38,7 @@ pub fn create(t: &Tools, k: &Key, name: &str, org: &str) -> Result<(), String> {
 }
 /// Names of the private keys in a keystore. Also proves the password is right.
 pub fn aliases(t: &Tools, store: &Path, pass: &str) -> Result<Vec<String>, String> {
+    let t = &suited(t, pass);
     if !store.is_file() { return Err("Choose a keystore file.".into()) }
     if pass.is_empty() { return Err("Enter the keystore password.".into()) }
     let o = Cmd::new(tool(t, "keytool")?, &["-J-Duser.language=en", "-list", "-keystore", &s(store), "-storepass:env", "LAGHU_STORE"]).env("LAGHU_STORE", pass).output().map_err(tidy)?;
@@ -39,6 +47,7 @@ pub fn aliases(t: &Tools, store: &Path, pass: &str) -> Result<Vec<String>, Strin
 }
 /// Signs `input` into `out`, checks the result, and returns the signer's SHA-256 fingerprint.
 pub fn apk(t: &Tools, k: &Key, input: &Path, out: &Path) -> Result<String, String> {
+    let t = &suited(t, &format!("{}{}", k.pass, k.key_pass));
     let signer = build_tool(t, "apksigner")?;
     std::fs::create_dir_all(out.parent().unwrap()).map_err(|e| e.to_string())?;
     let mid = out.with_extension("aligned");
@@ -52,6 +61,7 @@ pub fn apk(t: &Tools, k: &Key, input: &Path, out: &Path) -> Result<String, Strin
     Ok(r?.lines().find_map(|l| l.split("SHA-256 digest: ").nth(1)).unwrap_or_default().into())
 }
 pub fn bundle(t: &Tools, k: &Key, input: &Path, out: &Path) -> Result<String, String> {
+    let t = &suited(t, &format!("{}{}", k.pass, k.key_pass));
     let z = zip::ZipArchive::new(std::fs::File::open(input).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if z.file_names().any(|n| n.starts_with("META-INF/") && (n.ends_with(".RSA") || n.ends_with(".EC") || n.ends_with(".DSA"))) { return Err("Gradle already signed this bundle with the key set in the project's build file. Remove signingConfig there to use another key.".into()) }
     std::fs::create_dir_all(out.parent().unwrap()).map_err(|e| e.to_string())?;

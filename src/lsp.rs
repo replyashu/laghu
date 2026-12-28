@@ -193,7 +193,7 @@ impl Server {
         #[cfg(unix)]
         { use std::os::unix::process::CommandExt; k.process_group(0); }
         let mut child = k.spawn().map_err(|e| format!("Could not start {}: {e}", c.program.display()))?;
-        let mut s = Server::over(child.stdout.take().unwrap(), child.stdin.take().unwrap(), root, lang, options(lang), got);
+        let mut s = Server::over(child.stdout.take().unwrap(), child.stdin.take().unwrap(), root, lang, options(lang, c.env.iter().find(|e| e.0 == "JAVA_HOME").map(|e| Path::new(&e.1))), got);
         s.child = Some(child);
         Ok(s)
     }
@@ -397,14 +397,14 @@ fn below(d: &Path, depth: usize, ok: &dyn Fn(&Path) -> bool) -> Option<PathBuf> 
     v.iter().find(|p| ok(p)).cloned().or_else(|| if depth == 0 { None } else { v.iter().filter(|p| p.is_dir()).find_map(|p| below(p, depth - 1, ok)) })
 }
 /// Settings the Java server needs for Android projects.
-fn options(lang: &str) -> J {
+fn options(lang: &str, gradle_jdk: Option<&Path>) -> J {
     if lang != "java" { return obj([]) }
     // The server's own support for Android stops at older Gradle plugins, so it gets a script that describes the modules.
     let script = crate::app::Config::dir().join("servers/android.gradle");
     let mut g = vec![];
     if std::fs::create_dir_all(script.parent().unwrap()).and_then(|_| std::fs::write(&script, include_str!("android.gradle"))).is_ok() { g.push(("arguments".into(), J::Arr(vec!["--init-script".into(), script.display().to_string().into()]))) }
     // The server needs a newer JDK than many versions of Gradle can run on.
-    if let Some(j) = crate::sdk::gradle_jdk() { g.push(("java".into(), obj([("home", j.display().to_string().into())]))) }
+    if let Some(j) = gradle_jdk { g.push(("java".into(), obj([("home", j.display().to_string().into())]))) }
     let v = vec![("import".into(), obj([("gradle", J::Obj(g))]))];
     obj([("settings", obj([("java", J::Obj(v))]))])
 }
@@ -418,7 +418,7 @@ pub fn command(lang: &str, t: &crate::sdk::Tools, root: &Path) -> Option<crate::
     let Some(jar) = below(&home(lang), 2, &|p| p.is_file() && p.file_name().is_some_and(|f| { let f = f.to_string_lossy(); f.starts_with("org.eclipse.equinox.launcher_") && f.ends_with(".jar") })) else { return c(on_path("jdtls")?, &["-data", &data]) };
     let os = match (cfg!(target_os = "macos"), cfg!(windows), cfg!(target_arch = "aarch64")) { (true, _, true) => "config_mac_arm", (true, ..) => "config_mac", (_, true, _) => "config_win", (_, _, true) => "config_linux_arm", _ => "config_linux" };
     let conf = jar.parent()?.parent()?.join(os).display().to_string();
-    c(t.jdk.as_ref()?.join("bin/java"), &["-Declipse.application=org.eclipse.jdt.ls.core.id1", "-Dosgi.bundles.defaultStartLevel=4", "-Declipse.product=org.eclipse.jdt.ls.core.product", "-Xmx1G", "-Djava.import.generatesMetadataFilesAtProjectRoot=false", "--add-modules=ALL-SYSTEM", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-jar", &jar.display().to_string(), "-configuration", &conf, "-data", &data])
+    c(crate::jdk::for_java_server().or(t.jdk.clone())?.join("bin/java"), &["-Declipse.application=org.eclipse.jdt.ls.core.id1", "-Dosgi.bundles.defaultStartLevel=4", "-Declipse.product=org.eclipse.jdt.ls.core.product", "-Xmx1G", "-Djava.import.generatesMetadataFilesAtProjectRoot=false", "--add-modules=ALL-SYSTEM", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-jar", &jar.display().to_string(), "-configuration", &conf, "-data", &data])
 }
 /// Downloads a pinned release, checks its published SHA-256, and unpacks it.
 pub fn install_script(lang: &str) -> String {

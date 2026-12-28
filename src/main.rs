@@ -12,6 +12,7 @@ mod fold;
 mod format;
 mod git;
 mod inspect;
+mod jdk;
 mod layout;
 mod logcat;
 mod lsp;
@@ -36,7 +37,7 @@ const HELP: &str = "Laghu, a small Android IDE
 
   laghu [PROJECT]                       open the window
   laghu new DIR NAME PACKAGE [KIND]     create a project (KIND: compose, kotlin, java)
-  laghu doctor                          show the SDK and JDK that were found";
+  laghu doctor [PROJECT]                show the SDK and JDKs that were found, and the JDK a project gets";
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +48,16 @@ fn main() -> eframe::Result {
             let t = sdk::Tools::detect(None, None);
             let s = |p: Option<PathBuf>| p.map_or("not found".to_string(), |p| p.display().to_string());
             println!("SDK       {}\nJDK       {}\nadb       {}\nemulator  {}\nplatform  {}", s(t.sdk.clone()), s(t.jdk.clone()), s(t.adb()), s(t.emulator()), s(t.android_jar()));
+            let all = jdk::installed();
+            for j in &all { println!("Java      {:<10} {}", j.version, j.home.display()) }
+            if let Some(p) = args.get(1).map(PathBuf::from) {
+                let n = jdk::Needs::read(&p, &jdk::gradle_home());
+                let c = jdk::choose(&n, &all, None, None);
+                let o = |v: &Option<String>| v.clone().unwrap_or("unknown".into());
+                println!("\nGradle {}, Android Gradle plugin {}, Kotlin {}", o(&n.gradle), o(&n.agp), o(&n.kotlin));
+                println!("Uses Java {}, because {}", c.jdk.map_or("none".into(), |j| format!("{} from {}", j.version, j.home.display())), c.why);
+                if let Some(w) = c.warn { println!("{w}") }
+            }
             return Ok(());
         }
         Some("new") => {

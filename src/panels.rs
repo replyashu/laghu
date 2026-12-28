@@ -824,10 +824,19 @@ impl App {
         if let Some((p, l)) = drop { if let Some(s) = self.dbg.breaks.get_mut(&p) { s.remove(&l); if s.is_empty() { self.dbg.breaks.remove(&p); } } self.breaks_changed() }
     }
 
+    fn java_row(&mut self, ui: &mut egui::Ui, c: &crate::jdk::Choice) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Java").color(if self.java_trouble.is_some() { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color }));
+            ui.label(c.warn.as_deref().unwrap_or_default());
+            if let Some(j) = &c.better { if ui.button(format!("Use Java {} for this project", j.version)).on_hover_text(j.home.display().to_string()).clicked() { self.use_java(Some(j.home.clone())) } }
+            else if let Some(v) = c.get { ui.hyperlink_to(format!("Download Java {v} from Adoptium"), crate::jdk::download_page(v)); }
+        });
+    }
     fn problems_pane(&mut self, ui: &mut egui::Ui) {
         let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
         let list = self.all_problems();
-        if list.is_empty() { ui.weak("No problems from the last build."); return }
+        if let Some(j) = self.java_note().cloned() { self.java_row(ui, &j) }
+        if list.is_empty() { if self.java_note().is_none() { ui.weak("No problems from the last build."); } return }
         let mut go = None;
         egui::ScrollArea::both().id_salt("problems").auto_shrink([false, false]).show(ui, |ui| for p in &list {
             let c = if p.error { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
@@ -949,7 +958,23 @@ impl App {
             ui.add_space(12.0);
             ui.strong("JDK"); ui.label(show(&self.tools.jdk));
             if ui.small_button("Change").clicked() && let Some(d) = rfd::FileDialog::new().pick_folder() { self.cfg.jdk = Some(d); self.cfg.save(); self.redetect() }
+            if self.cfg.jdk.is_some() && ui.small_button("Automatic").on_hover_text("Choose the Java for each project by its versions").clicked() { self.cfg.jdk = None; self.cfg.save(); self.redetect() }
         });
+        if let Some(root) = self.project.as_ref().map(|p| p.root.clone()) {
+            let mine = self.cfg.java_for.get(&root).cloned();
+            let mut to = mine.clone();
+            ui.horizontal(|ui| {
+                ui.strong("Java for this project");
+                let now = self.java.jdk.as_ref().map_or("none".into(), |j| j.version.clone());
+                egui::ComboBox::from_id_salt("java").width(220.0).selected_text(if mine.is_some() { now } else { format!("Automatic ({now})") }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut to, None, "Automatic");
+                    for j in &self.jdks { ui.selectable_value(&mut to, Some(j.home.clone()), &j.version).on_hover_text(j.home.display().to_string()); }
+                });
+                ui.weak(format!("Used because {}", self.java.why));
+            });
+            if let Some(c) = Some(self.java.clone()).filter(|c| c.warn.is_some()) { self.java_row(ui, &c) }
+            if to != mine { self.use_java(to) }
+        }
         let working = self.jobs.values().any(|(w, _)| matches!(w, Work::Sdk { .. }));
         if self.tools.sdkmanager().is_none() {
             ui.horizontal(|ui| {
