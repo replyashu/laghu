@@ -157,6 +157,39 @@ impl App {
             for l in &g.log { ui.weak(l); }
         });
     }
+    #[cfg(unix)]
+    fn term_run(&mut self, c: Cmd) { let n = c.line(); self.open_term(c, &n) }
+    #[cfg(unix)]
+    fn open_term(&mut self, c: Cmd, name: &str) {
+        self.pane = Some(Pane::Terminal);
+        let ctx = self.ctx.clone();
+        match crate::term::Term::start(&self.tools.env(c), name, move || ctx.request_repaint()) { Ok(t) => { self.terms.push(t); self.term_tab = self.terms.len() - 1; self.term_input = "focus".into() } Err(e) => self.notify(e, true) }
+    }
+    #[cfg(unix)]
+    pub fn open_shell(&mut self) {
+        let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or(sdk::home());
+        let sh = std::env::var("SHELL").ok().filter(|s| Path::new(s).is_file()).unwrap_or("/bin/sh".into());
+        let name = sh.rsplit('/').next().unwrap_or("shell").to_string();
+        self.open_term(Cmd::new(sh, &["-l"]).cwd(&root), &name)
+    }
+    #[cfg(unix)]
+    fn terminal_pane(&mut self, ui: &mut egui::Ui) {
+        if self.terms.is_empty() { self.open_shell() }
+        let mut close = None;
+        ui.horizontal(|ui| {
+            for (i, t) in self.terms.iter().enumerate() {
+                let n = match t.ended { None => t.title().to_string(), Some(0) => format!("{} (done)", t.title()), Some(c) => format!("{} (exit {c})", t.title()) };
+                if ui.selectable_label(i == self.term_tab, n).clicked() { self.term_tab = i; self.term_input = "focus".into() }
+                if ui.add(egui::Button::new(RichText::new("×").weak()).frame(false)).on_hover_text("Close this terminal").clicked() { close = Some(i) }
+            }
+            if ui.small_button("New").clicked() { self.open_shell() }
+        });
+        if let Some(i) = close { self.terms.remove(i); if self.terms.is_empty() { self.pane = None; return } if self.term_tab >= i { self.term_tab = self.term_tab.saturating_sub(1) } }
+        let (th, focus) = (self.theme(), !std::mem::take(&mut self.term_input).is_empty());
+        self.term_tab = self.term_tab.min(self.terms.len().saturating_sub(1));
+        if let Some(t) = self.terms.get_mut(self.term_tab) { ui.push_id(self.term_tab, |ui| self.term_focus = t.show(ui, &th, focus)); }
+    }
+    #[cfg(windows)]
     fn term_run(&mut self, c: Cmd) { self.pane = Some(Pane::Terminal); self.term.line(format!("$ {}", c.line())); self.spawn(Work::Terminal, c); }
 
     pub fn pane(&mut self, ui: &mut egui::Ui, p: Pane) {
@@ -327,6 +360,7 @@ impl App {
         if let Some(t) = copy { self.ctx.copy_text(t) }
     }
 
+    #[cfg(windows)]
     fn terminal_pane(&mut self, ui: &mut egui::Ui) {
         let busy = self.jobs.values().any(|(w, _)| matches!(w, Work::Terminal));
         ui.horizontal(|ui| {

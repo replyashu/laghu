@@ -11,6 +11,10 @@ rfd = "0.15"
 roxmltree = "0.20"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 regex = "1"
+vt100 = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "s"

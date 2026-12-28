@@ -15,6 +15,8 @@ mod sdk;
 mod sign;
 mod syntax;
 mod templates;
+#[cfg(unix)]
+mod term;
 
 use std::path::{Path, PathBuf};
 

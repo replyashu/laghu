@@ -27,7 +27,8 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Release | Create a signing key, build a signed APK or app bundle (Build, then Build signed release) |
 | Devices | List devices, create and start emulators, take screenshots |
 | Layouts | Live XML layout preview (approximate), click a view to jump to its code |
-| Other | SDK package manager, APK analyzer, Git status, diff, commit, pull and push, command runner |
+| Other | SDK package manager, APK analyzer, Git status, diff, commit, pull and push |
+| Terminal | Real shells in tabs, with colours, history, mouse selection and full-screen programs such as `vim` |
 
 ## What is missing compared with Android Studio
 
@@ -37,7 +38,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 - Kotlin and Java analysis without a separate download. Until one is installed, completion reads declarations and class files, so it cannot infer every type, and errors appear after a build
 - Refactoring beyond renaming and what a language server offers as a fix
 - Database, network and layout inspectors
-- A full terminal: the command runner does not support programs that take over the screen, such as `vim`
+- Mouse clicks inside terminal programs, and tabs with a real terminal on Windows, which keeps a simple command runner
 
 Files of several thousand lines open and edit fine, but use a few hundred MB of memory while they are open.
 

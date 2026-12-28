@@ -23,7 +23,7 @@ pub enum Msg {
 /// What a running process is for, and what follows if it succeeds.
 pub enum Work {
     Build(After), Install { serial: String, app: String, debug: bool }, Launch,
-    Logcat(String), Terminal, Sdk { refresh: bool }, Emulator,
+    Logcat(String), #[cfg_attr(unix, allow(dead_code))] Terminal, Sdk { refresh: bool }, Emulator,
 }
 #[derive(Clone)]
 pub enum After { Nothing, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
@@ -112,6 +112,7 @@ pub struct Debug {
 }
 
 pub struct App {
+    #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
     pub lsp: HashMap<&'static str, lsp::Server>, lsp_turn: u64,
     pub dbg: Debug,
     pub ctx: egui::Context, pub tx: Sender<Msg>, rx: Receiver<Msg>, ptx: Sender<Event>, poll: Arc<Mutex<Poll>>,
@@ -121,7 +122,7 @@ pub struct App {
     pub devices: Vec<Device>, pub avds: Vec<String>, pub packages: Result<Vec<Package>, String>, pub packages_busy: bool, pub sdk_filter: String,
     pub jobs: HashMap<JobId, (Work, Job)>, next_job: JobId,
     pub build: Console, pub build_label: String, build_start: Instant, pub problems: Vec<Problem>,
-    pub term: Console, pub term_input: String, pub term_past: Vec<String>, pub sdk_out: Console, pub sdk_input: String,
+    pub term: Console, pub term_input: String, #[cfg_attr(unix, allow(dead_code))] pub term_past: Vec<String>, pub sdk_out: Console, pub sdk_input: String,
     pub log: Log, pub search: Search, pub find: Find, pub palette: Option<Palette>, pub dialog: Option<Dialog>,
     pub open_dirs: HashSet<PathBuf>, pub dirs: HashMap<PathBuf, Vec<(PathBuf, bool)>>,
     pub apk: Option<apk::Report>, pub diff: (String, String), pub commit_msg: String, pub commit_pick: HashSet<String>,
@@ -143,7 +144,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -568,7 +569,9 @@ impl App {
         if hit(cmd_shift(Key::O)) || hit(cmd(Key::P)) { self.palette(Pal::Files) }
         if hit(cmd_shift(Key::D)) { self.run_app(true) }
         if hit(cmd(Key::F8)) { self.toggle_break() }
-        if self.dbg.paused {
+        // Keys without Cmd go to the program in a focused terminal.
+        let free = !self.term_focus;
+        if self.dbg.paused && free {
             if hit(Sc::new(M::SHIFT, Key::F8)) { self.debug(Req::Step(Step::Out)) }
             if hit(Sc::new(M::NONE, Key::F8)) { self.debug(Req::Step(Step::Over)) }
             if hit(Sc::new(M::NONE, Key::F7)) { self.debug(Req::Step(Step::Into)) }
@@ -578,15 +581,15 @@ impl App {
         if hit(cmd(Key::T)) { self.palette(Pal::Symbols) }
         if hit(cmd(Key::L)) { self.palette(Pal::Line) }
         if hit(cmd(Key::S)) { self.save_all(); }
-        if hit(cmd(Key::W)) { self.close_buffer(self.active, false) }
+        if free && hit(cmd(Key::W)) { self.close_buffer(self.active, false) }
         if hit(cmd(Key::F)) { let s = self.buffers.get(self.active).map(|b| b.selection().to_string()).filter(|s| !s.is_empty() && !s.contains('\n')); if let Some(s) = s { self.find.query = s } self.find.open = true; self.find.focus = true }
         if hit(cmd(Key::B)) { self.goto_definition() }
         if hit(cmd(Key::R)) { self.run_app(false) }
         if hit(cmd(Key::F9)) { self.build_variant(After::Nothing) }
         if hit(cmd(Key::OpenBracket)) { self.go_back() }
-        if hit(Sc::new(M::ALT, Key::F7)) { self.usages() }
-        if hit(Sc::new(M::SHIFT, Key::F6)) { self.rename_symbol() }
-        if hit(Sc::new(M::ALT, Key::Enter)) { self.fixes() }
+        if free && hit(Sc::new(M::ALT, Key::F7)) { self.usages() }
+        if free && hit(Sc::new(M::SHIFT, Key::F6)) { self.rename_symbol() }
+        if free && hit(Sc::new(M::ALT, Key::Enter)) { self.fixes() }
     }
     fn import_word(&mut self) {
         if let Some(b) = self.buffers.get_mut(self.active) { let w = b.word().to_string(); if !b.offer_imports(&self.lib) { self.notify(if self.lib_ready { format!("Nothing to import for {w}.") } else { "Still reading the SDK. Try again in a moment.".into() }, true) } }
@@ -1054,6 +1057,13 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         self.messages();
+        #[cfg(unix)]
+        {
+            let mut done = false;
+            for t in &mut self.terms { let was = t.ended; t.pump(); done |= was != t.ended }
+            // It may have been a pull or a commit.
+            if done { self.refresh_git() }
+        }
         if self.last_check.elapsed() > Duration::from_secs(2) {
             self.last_check = Instant::now();
             for b in &mut self.buffers { b.check_disk() }
@@ -1066,7 +1076,9 @@ impl eframe::App for App {
         }
         let title = self.project.as_ref().map_or("FerroStudio".into(), |p| format!("{} - FerroStudio", p.root.file_name().unwrap_or_default().to_string_lossy()));
         if title != self.title { self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone())); self.title = title }
-        if self.dialog.is_none() && self.palette.is_none() { self.shortcuts() }
+        // Where Ctrl is the shortcut key, a focused terminal needs it for itself.
+        if self.dialog.is_none() && self.palette.is_none() && (cfg!(target_os = "macos") || !self.term_focus) { self.shortcuts() }
+        self.term_focus = false;
         egui::Panel::top("top").show(ui, |ui| { self.menu(ui); self.toolbar(ui); ui.add_space(2.0); });
         egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
         if let Some(p) = self.pane { egui::Panel::bottom("pane").resizable(true).default_size(230.0).min_size(90.0).show(ui, |ui| self.pane(ui, p)); }
@@ -1088,6 +1100,8 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for (_, j) in self.jobs.values() { j.stop() }
         self.lsp.clear();
+        #[cfg(unix)]
+        self.terms.clear();
         self.save_breaks();
         // Let go of the app before leaving, so it is not left frozen at a breakpoint.
         if let Some(s) = self.dbg.on.take() {
@@ -1323,6 +1337,40 @@ mod tests {
         for _ in 0..3 { w.frame(vec![]) }
         assert!(w.text.contains("Download (51 MB)") && w.text.contains("Running") && w.text.contains("Analyze this project"), "{}", w.text);
         w.app.stop_analysis();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test] fn terminal_through_the_window() {
+        let root = std::env::temp_dir().join(format!("fs-term-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut w = open(&root);
+        w.app.pane = Some(Pane::Terminal);
+        let c = crate::proc::Cmd::new("/bin/sh", &[]).cwd(&root).env("PS1", "> ").env("ENV", "");
+        w.app.terms.push(crate::term::Term::start(&c, "first", || {}).unwrap());
+        w.app.term_input = "focus".into();
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(w.app.term_focus);
+        let typed = |w: &mut Win, t: &str| { for c in t.chars() { w.frame(vec![egui::Event::Text(c.into())]) } w.key(Key::Enter, M::NONE) };
+        typed(&mut w, "echo \"in-$((6*7)) $(basename \"$PWD\")\"");
+        let name = root.file_name().unwrap().to_string_lossy().to_string();
+        w.until("output", |w| w.app.terms[0].text().contains(&format!("in-42 {name}")));
+        w.until("drawn", |w| w.text.contains("in-42"));
+        // Tab and the arrows reach the shell instead of moving the focus.
+        w.key(Key::Tab, M::NONE); w.key(Key::ArrowDown, M::NONE); w.key(Key::Escape, M::NONE);
+        w.frame(vec![]);
+        assert!(w.app.term_focus);
+        w.key(Key::U, M::CTRL);
+        w.frame(vec![egui::Event::Paste("echo pasted-$((1+1))".into())]);
+        w.key(Key::Enter, M::NONE);
+        w.until("paste", |w| w.app.terms[0].text().contains("pasted-2"));
+        w.app.terms.push(crate::term::Term::start(&c, "second", || {}).unwrap());
+        (w.app.term_tab, w.app.term_input) = (1, "focus".into());
+        for _ in 0..3 { w.frame(vec![]) }
+        typed(&mut w, "exit 4");
+        w.until("exit shown", |w| w.text.contains("second (exit 4)"));
+        assert!(w.app.terms[0].ended.is_none());
+        w.app.terms.clear();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
