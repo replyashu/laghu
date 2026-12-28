@@ -10,7 +10,7 @@ use crate::lsp::{self, Ask, J, Out};
 use crate::inspect::{self, At};
 use crate::design::{self, Edit};
 use crate::git::{self, Commit, Git, Keep};
-use crate::{apk, layout, logcat, preview, profile, sign};
+use crate::{apk, layout, logcat, preview, profile, sign, testing};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -31,13 +31,16 @@ pub enum Work {
     Logcat(String), #[cfg_attr(unix, allow(dead_code))] Terminal, Sdk { refresh: bool }, Emulator, Profile,
 }
 #[derive(Clone)]
-pub enum After { Nothing, Preview { module: Module, variant: String, serial: String, method: String, provider: Option<String> }, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
+pub enum After { Nothing, Tests { run: testing::Run, since: std::time::SystemTime }, Preview { module: Module, variant: String, serial: String, method: String, provider: Option<String> }, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, History, Debug, Profile, Inspect }
+pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, History, Tests, Debug, Profile, Inspect }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side { Files, Structure, Git }
 
+/// The last test run and what came of it.
+#[derive(Default)]
+pub struct Tests { pub run: Option<testing::Run>, pub cases: Vec<testing::Case>, pub open: Option<usize>, pub failed: bool }
 /// The Git history: whose it is (a file, or the project), the filter, and the commit that is open.
 #[derive(Default)]
 pub struct History { pub file: Option<PathBuf>, pub commits: Vec<Commit>, pub filter: String, pub open: String, pub detail: String, pub turn: u64 }
@@ -156,7 +159,7 @@ pub struct Designer { pub on: bool, grab: Option<layout::Grab>, draft: Option<(P
 #[derive(Default)]
 pub struct Shown { turn: u64, pub busy: bool, pub method: String, pub picture: Option<egui::TextureHandle>, pub error: String, pub on: String, key: (PathBuf, usize, u64), found: Vec<preview::Preview> }
 pub struct App {
-    pub history: History, pub shown: Shown, pub designer: Designer,
+    pub tests: Tests, pub history: History, pub shown: Shown, pub designer: Designer,
     pub insp: Inspector,
     pub prof: Profiler,
     #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
@@ -191,7 +194,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { history: History::default(), shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { tests: Tests::default(), history: History::default(), shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -405,7 +408,9 @@ impl App {
         self.build.clear();
         self.problems.clear();
         self.pane = Some(Pane::Build);
-        let c = self.tools.env(project::gradle(&root, args));
+        let mut c = self.tools.env(project::gradle(&root, args));
+        // Without this Gradle would test on every connected device.
+        if let After::Tests { run, .. } = &after && let Some(s) = &run.serial { c = c.env("ANDROID_SERIAL", s) }
         self.build.line(format!("$ gradle {}", args.join(" ")));
         self.build_label = format!("Running {}", args.join(" "));
         self.build_start = Instant::now();
@@ -457,6 +462,14 @@ impl App {
         match work {
             Work::Build(after) => {
                 self.refresh_git();
+                if let After::Tests { run, since } = &after && let Some(cases) = run.results(*since, code == 0) {
+                    let bad = cases.iter().filter(|c| c.state == testing::State::Failed).count();
+                    self.build_label = if bad > 0 { format!("{bad} of {} tests failed", cases.len()) } else { let n = cases.iter().filter(|c| c.state == testing::State::Passed).count(); format!("{n} test{} passed", if n == 1 { "" } else { "s" }) };
+                    self.tests.open = cases.iter().position(|c| c.state == testing::State::Failed);
+                    self.tests.cases = cases;
+                    self.pane = Some(Pane::Tests);
+                    return;
+                }
                 if code != 0 {
                     if matches!(after, After::Preview { .. }) { (self.shown.busy, self.shown.error) = (false, "The build failed, so there is no new picture.".into()) }
                     let n = self.problems.iter().filter(|p| p.error).count();
@@ -467,6 +480,7 @@ impl App {
                 self.build_label = format!("Build finished in {secs:.1}s");
                 match after {
                     After::Nothing => {}
+                    After::Tests { .. } => { self.tests.cases.clear(); self.notify("There are no tests to run here.", false) }
                     After::Preview { module, variant, serial, method, provider } => {
                         let (Some((apk, app)), Some(adb)) = (project::built_apk(&module, &variant), self.tools.adb()) else { (self.shown.busy, self.shown.error) = (false, "Gradle finished but no APK was found for this variant.".into()); return };
                         self.build_label = "Showing the preview".into();
@@ -666,6 +680,7 @@ impl App {
         let hit = |s: Sc| ctx.input_mut(|i| i.consume_shortcut(&s));
         if self.project.is_none() { if hit(cmd(Key::O)) { self.pick_folder() } return }
         // Longer chords go first: a plain Cmd+O check also accepts Cmd+Shift+O.
+        if hit(cmd_shift(Key::T)) { self.run_test_here(false) }
         if hit(cmd_shift(Key::F)) { let s = self.buffers.get(self.active).map(|b| b.selection().to_string()); self.find_in_files(s, false) }
         if hit(cmd_shift(Key::O)) || hit(cmd(Key::P)) { self.palette(Pal::Files) }
         if hit(cmd_shift(Key::D)) { self.run_app(true) }
@@ -738,7 +753,9 @@ impl App {
                 if item(ui, "Build signed release…", None) { act = Some(Box::new(App::sign_dialog)) }
                 if item(ui, "Build and analyze APK", None) { act = Some(Box::new(|a| if let Some(module) = a.current_module() { let variant = a.variant.clone(); a.build_variant(After::Apk { module, variant }) })) }
                 ui.separator();
-                if item(ui, "Run unit tests", None) { act = Some(Box::new(|a| { let t = format!("{}UnitTest", a.task_name("test")); a.gradle(&[&t], After::Nothing) })) }
+                if item(ui, "Run unit tests", None) { act = Some(Box::new(App::module_tests)) }
+                if item(ui, "Run test at cursor", Some(cmd_shift(Key::T))) { act = Some(Box::new(|a| a.run_test_here(false))) }
+                if item(ui, "Run tests in this file", None) { act = Some(Box::new(|a| a.run_test_here(true))) }
                 if item(ui, "Run lint", None) { act = Some(Box::new(|a| { let t = a.task_name("lint"); a.gradle(&[&t], After::Nothing) })) }
                 if item(ui, "Show dependencies", None) { act = Some(Box::new(|a| { let (t, c) = (format!("{}:dependencies", a.module.trim_end_matches(':')), format!("{}CompileClasspath", a.variant)); a.gradle(&[&t, "--configuration", &c], After::Nothing) })) }
                 if item(ui, "Clean", None) { act = Some(Box::new(|a| a.gradle(&["clean"], After::Nothing))) }
@@ -801,7 +818,7 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::History, "History"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
+            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Tests, "Tests"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::History, "History"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
                 let n = if p == Pane::Problems && !self.all_problems().is_empty() { format!("{n} {}", self.all_problems().len()) } else { n.to_string() };
@@ -1016,6 +1033,47 @@ impl App {
         let Some(p) = &self.project else { return };
         let s = p.index.symbols.iter().find(|s| s.name == m && (s.container.ends_with(c) || s.file.file_stem().is_some_and(|f| f == c || c.strip_suffix("Kt").is_some_and(|c| f == c))));
         match s.map(|s| (s.file.clone(), s.line)) { Some((f, l)) => self.open_file(&f, Some((l, 1))), None => self.notify(format!("{name} is not in this project's source."), false) }
+    }
+}
+
+// ---- Tests ----
+impl App {
+    pub fn run_tests(&mut self, run: testing::Run) {
+        if self.building() { self.notify("A build is already running.", true); return }
+        let args = run.args();
+        self.tests.run = Some(run.clone());
+        // Files carry whole seconds on some disks.
+        let since = std::time::SystemTime::now() - Duration::from_secs(1);
+        self.gradle(&args.iter().map(String::as_str).collect::<Vec<_>>(), After::Tests { run, since });
+    }
+    /// Runs the test at the cursor, or all tests of the open file.
+    pub fn run_test_here(&mut self, whole: bool) {
+        let Some(b) = self.buffers.get(self.active) else { return };
+        let Some((class, method)) = testing::at(&b.text, b.lang, if whole { 0 } else { b.cursor_byte() }) else { self.notify("There are no tests in this file.", true); return };
+        let path = b.path.clone();
+        let Some(m) = self.project.as_ref().and_then(|p| p.modules.iter().filter(|m| path.starts_with(&m.dir)).max_by_key(|m| m.dir.components().count())).cloned() else { return };
+        let device = path.strip_prefix(&m.dir).is_ok_and(|p| p.starts_with("src/androidTest") || p.components().nth(1).is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("androidTest")));
+        if device && !self.devices.iter().any(|d| d.serial == self.serial && d.state == "device") { self.notify("This test runs on a device. Connect a phone or start an emulator.", true); self.pane = Some(Pane::Devices); return }
+        let variant = if m.variants.contains(&self.variant) { self.variant.clone() } else { m.variants.iter().find(|v| v.to_lowercase().ends_with("debug")).or(m.variants.first()).cloned().unwrap_or_default() };
+        let only = match method.filter(|_| !whole) { Some(t) => format!("{class}#{t}"), None => class };
+        self.run_tests(testing::Run { module: m.name, dir: m.dir, variant, serial: device.then(|| self.serial.clone()), only: vec![only] });
+    }
+    fn module_tests(&mut self) {
+        let Some(m) = self.current_module() else { return };
+        self.run_tests(testing::Run { module: m.name, dir: m.dir, variant: self.variant.clone(), serial: None, only: vec![] });
+    }
+    /// Opens the source of a test, at the line that failed if there is one.
+    pub fn open_test(&mut self, c: &testing::Case) {
+        let outer = c.class.split('$').next().unwrap_or("");
+        let (pkg, name) = outer.rsplit_once('.').unwrap_or(("", outer));
+        let Some(p) = &self.project else { return };
+        let folder = pkg.replace('.', "/");
+        let mut files: Vec<&PathBuf> = p.index.symbols.iter().filter(|s| s.name == name).map(|s| &s.file).collect();
+        files.sort_by_key(|f| !f.parent().is_some_and(|d| d.ends_with(&folder)));
+        let Some(f) = files.first().map(|f| f.to_path_buf()) else { self.notify(format!("The source of {name} was not found."), true); return };
+        let line = testing::line(&c.detail, &f.file_name().unwrap_or_default().to_string_lossy())
+            .or_else(|| std::fs::read_to_string(&f).ok()?.lines().position(|l| l.contains(&format!("fun {}(", c.name)) || l.contains(&format!("fun `{}`", c.name)) || l.contains(&format!("void {}(", c.name))).map(|i| i + 1));
+        self.open_file(&f, line.map(|l| (l, 1)));
     }
 }
 
@@ -2271,5 +2329,47 @@ mod tests {
         w.until("aborted", |w| git(w).doing.is_none());
         w.app.buffers.clear();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Runs single tests, whole files and tests on a device. Run with FS_SERIAL and FS_SRC set to the sample with tests.
+    #[test] #[ignore] fn testing_through_the_window() {
+        use testing::State::*;
+        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists()).unwrap().to_path_buf();
+        let mut w = open(&root);
+        w.app.serial = std::env::var("FS_SERIAL").unwrap();
+        let serial = w.app.serial.clone();
+        w.until("ready", |w| w.app.devices.iter().any(|d| d.serial == serial) && w.app.project.as_ref().unwrap().index.symbols.iter().any(|s| s.name == "SumTest"));
+        let got = |w: &Win| w.app.tests.cases.iter().map(|c| (c.name.clone(), c.state)).collect::<Vec<_>>();
+        let done = |w: &mut Win, what: &str| { assert!(w.app.building(), "{:?}", w.app.note.as_ref().map(|n| &n.0)); let t = Instant::now(); w.until(what, |w| !w.app.building()); w.frame(vec![]); println!("{what}: {:?} {}", t.elapsed(), w.app.build_label) };
+        w.app.open_file(&src, Some((8, 5)));
+        w.frame(vec![]);
+        w.key(Key::T, M { command: true, mac_cmd: true, shift: true, ..M::NONE });
+        done(&mut w, "one test");
+        assert_eq!(got(&w), [("adds".to_string(), Passed)], "{}", w.app.build.lines.join("\n"));
+        w.app.run_test_here(true);
+        done(&mut w, "whole file");
+        let mut all = got(&w); all.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(all, [("adds".to_string(), Passed), ("later".into(), Skipped), ("two words fail".into(), Failed)]);
+        assert!(w.text.contains("1 passed, 1 failed, 1 skipped"), "{}", w.text);
+        // A click on the failed test goes to the line that failed.
+        let (x, y) = w.find("two words fail"); w.click(x, y);
+        for _ in 0..3 { w.frame(vec![]) }
+        let b = &w.app.buffers[w.app.active];
+        assert_eq!((b.path.file_name().unwrap().to_str().unwrap(), b.line_col().0), ("SumTest.kt", 12));
+        let (x, y) = w.find("Run failed again"); w.click(x, y);
+        done(&mut w, "failed again");
+        assert_eq!(got(&w), [("two words fail".to_string(), Failed)]);
+        // Nothing changed, so Gradle skips the tests, and their results are still shown.
+        w.app.open_file(&src, Some((8, 5))); w.frame(vec![]);
+        for _ in 0..2 { w.app.run_test_here(false); done(&mut w, "unchanged"); assert_eq!(got(&w), [("adds".to_string(), Passed)]) }
+        // On the device, and only on the chosen one.
+        let dev = root.join("app/src/androidTest/java/dev/ferrostudio/tested/OnDevice.kt");
+        w.app.open_file(&dev, Some((10, 5))); w.frame(vec![]);
+        w.app.run_test_here(false);
+        done(&mut w, "on the device");
+        // Gradle downloads the runner for this when it is first used, which a test should not do.
+        if w.app.build.lines.iter().any(|l| l.contains("unified-test-platform")) { println!("SKIPPED the device test: its runner is not on this computer"); return }
+        assert_eq!(got(&w), [("name".to_string(), Passed)], "{}", w.app.build.lines.join("\n"));
     }
 }

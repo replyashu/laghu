@@ -20,6 +20,7 @@ mod sdk;
 mod sign;
 mod syntax;
 mod templates;
+mod testing;
 #[cfg(unix)]
 mod term;
 

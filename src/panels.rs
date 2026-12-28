@@ -222,6 +222,48 @@ impl App {
         let remote = Cmd { args: vec!["remote".into()], ..c.clone() }.output().unwrap_or_default();
         match remote.lines().find(|r| *r == "origin").or(remote.lines().next()) { Some(r) if !has && !g.branch.is_empty() => Cmd { args: ["push", "-u", r, &g.branch].map(String::from).into(), ..c }, _ => c }
     }
+    fn tests_pane(&mut self, ui: &mut egui::Ui) {
+        use crate::testing::State;
+        let count = |s| self.tests.cases.iter().filter(|c| c.state == s).count();
+        let (ok, bad, skip) = (count(State::Passed), count(State::Failed), count(State::Skipped));
+        let mut run = None;
+        ui.horizontal(|ui| {
+            ui.strong("Tests");
+            if let Some(r) = &self.tests.run {
+                let busy = self.building();
+                if ui.add_enabled(!busy, egui::Button::new("Run again")).clicked() { run = Some(r.clone()) }
+                if bad > 0 && ui.add_enabled(!busy, egui::Button::new("Run failed again")).clicked() {
+                    let only = self.tests.cases.iter().filter(|c| c.state == State::Failed).map(|c| format!("{}#{}", c.class, c.name.split('[').next().unwrap_or(&c.name))).collect();
+                    run = Some(crate::testing::Run { only, ..r.clone() });
+                }
+                if busy { ui.spinner(); }
+            }
+            if !self.tests.cases.is_empty() {
+                ui.label(format!("{ok} passed, {bad} failed, {skip} skipped, {:.1} s", self.tests.cases.iter().map(|c| c.secs).sum::<f32>()));
+                ui.checkbox(&mut self.tests.failed, "Only failed");
+            }
+        });
+        if let Some(r) = run { self.run_tests(r); return }
+        if self.tests.cases.is_empty() { ui.weak("Put the cursor in a test and choose Build, Run test at cursor."); return }
+        let mut open = None;
+        egui::Panel::left("cases").resizable(true).default_size(460.0).show(ui, |ui| egui::ScrollArea::both().id_salt("cases").auto_shrink([false, false]).show(ui, |ui| {
+            let mut class = "";
+            for (i, c) in self.tests.cases.iter().enumerate().filter(|c| !self.tests.failed || c.1.state == State::Failed) {
+                if c.class != class { class = &c.class; ui.strong(class); }
+                ui.horizontal(|ui| {
+                    let (t, col) = match c.state { State::Passed => ("passed", Color32::from_rgb(0x7d, 0xa8, 0x5c)), State::Failed => ("failed", ui.visuals().error_fg_color), State::Skipped => ("skipped", ui.visuals().weak_text_color()) };
+                    ui.label(RichText::new(t).small().color(col));
+                    if ui.selectable_label(self.tests.open == Some(i), &c.name).clicked() { open = Some(i) }
+                    ui.weak(format!("{:.2} s", c.secs));
+                });
+            }
+        }));
+        if let Some(c) = self.tests.open.and_then(|i| self.tests.cases.get(i)) {
+            if c.detail.is_empty() { ui.weak(if c.state == State::Skipped { "This test was skipped." } else { "This test passed." }); }
+            egui::ScrollArea::both().id_salt("trace").auto_shrink([false, false]).show(ui, |ui| ui.add(egui::Label::new(RichText::new(&c.detail).monospace()).wrap_mode(egui::TextWrapMode::Extend)));
+        }
+        if let Some(i) = open { self.tests.open = Some(i); let c = self.tests.cases[i].clone(); self.open_test(&c) }
+    }
     fn history_pane(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong(self.history.file.as_ref().map_or("Project".into(), |f| f.file_name().unwrap_or_default().to_string_lossy().to_string()));
@@ -314,6 +356,7 @@ impl App {
             Pane::Profile => self.profile_pane(ui),
             Pane::Inspect => self.inspect_pane(ui),
             Pane::History => self.history_pane(ui),
+            Pane::Tests => self.tests_pane(ui),
             Pane::Diff => {
                 ui.strong(&self.diff.0);
                 diff_text(ui, &self.diff.1, "diff");

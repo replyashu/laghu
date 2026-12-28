@@ -8,6 +8,12 @@ use std::sync::LazyLock;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preview { pub label: String, /** Where its first annotation starts. */ pub from: usize, pub line: usize, pub method: String, pub provider: Option<String> }
 
+/// The text with blanks for its comments and strings, so that their brackets and words do not count.
+pub fn blank(text: &str, lang: Lang) -> Option<String> {
+    let mut code = text.as_bytes().to_vec();
+    for (r, k) in syntax::lex(text, lang) { if matches!(k, Kind::Comment | Kind::Str) { for b in &mut code[r] { if *b != b'\n' { *b = b' ' } } } }
+    String::from_utf8(code).ok()
+}
 /// Finds the top-level previews of a Kotlin file.
 pub fn find(text: &str) -> Vec<Preview> {
     static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@(?:[\w.]+\.)?Preview(\w*)").unwrap());
@@ -15,11 +21,7 @@ pub fn find(text: &str) -> Vec<Preview> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bname\s*=\s*"([^"$\\]*)""#).unwrap());
     static PROVIDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@PreviewParameter\s*\(\s*(?:provider\s*=\s*)?([\w.]+)::class").unwrap());
     if !text.contains("@Preview") { return vec![] }
-    // Comments and strings are blanked, so their brackets and words do not count.
-    let mut code = text.as_bytes().to_vec();
-    for (r, k) in syntax::lex(text, Lang::Kotlin) { if matches!(k, Kind::Comment | Kind::Str) { for b in &mut code[r] { if *b != b'\n' { *b = b' ' } } } }
-    let code = String::from_utf8_lossy(&code).to_string();
-    if code.len() != text.len() { return vec![] }
+    let Some(code) = blank(text, Lang::Kotlin) else { return vec![] };
     let head = |k: &str| code.lines().find_map(|l| l.trim().strip_prefix(k).map(|r| r.trim().trim_end_matches(';').to_string()));
     let pkg = head("package ").unwrap_or_default();
     let dot = |c: &str| if pkg.is_empty() { c.to_string() } else { format!("{pkg}.{c}") };
