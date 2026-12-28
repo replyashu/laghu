@@ -2100,8 +2100,14 @@ mod tests {
         assert!(!dump.exists());
         // Nothing stays behind on the device: no files, and the reading loop ends.
         assert_eq!(sh("ls /data/local/tmp | grep ferrostudio"), "");
-        std::thread::sleep(Duration::from_secs(3));
-        assert_eq!(sh("ps -A -o ARGS | grep '[p]idof dev.ferrostudio'").trim(), "");
+        // It notices at the end of a reading, which can take a few seconds on a busy device.
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let left = sh("ps -A -o ARGS | grep '[p]idof dev.ferrostudio'; echo asked");
+            if left.trim() == "asked" { break }
+            assert!(Instant::now() < end, "{left}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     /// Presses both Download buttons. Run with FS_HOME set to an empty folder.

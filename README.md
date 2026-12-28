@@ -1,6 +1,6 @@
 # FerroStudio
 
-A small native Android IDE written in Rust. The program is one binary of about 9 MB, with no JVM or browser engine inside.
+A small native Android IDE written in Rust. The program is one binary of about 6.5 MB, with no JVM or browser engine inside.
 
 It drives the same tools Android Studio does: your project's Gradle wrapper, `adb`, the emulator and `sdkmanager`. Those are separate downloads, and they need the same disk space with any IDE.
 

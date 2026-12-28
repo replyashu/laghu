@@ -47,8 +47,8 @@ impl Term {
         let mut k = Command::new(&c.program);
         k.args(&c.args).env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("LANG", std::env::var("LANG").unwrap_or("en_US.UTF-8".into())).envs(c.env.iter().map(|(a, b)| (a, b))).stdin(io()?).stdout(io()?).stderr(io()?);
         if let Some(d) = &c.cwd { k.current_dir(d); }
-        // Safety: only async-signal-safe calls between fork and exec. They make the terminal the child's own.
-        unsafe { k.pre_exec(|| { if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 { return Err(std::io::Error::last_os_error()) } Ok(()) }); }
+        // Safety: only async-signal-safe calls between fork and exec. They make the terminal the child's own. A FerroStudio started in the background ignores Ctrl+C, which its shells must not take over.
+        unsafe { k.pre_exec(|| { if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 { return Err(std::io::Error::last_os_error()) } for s in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTSTP] { libc::signal(s, libc::SIG_DFL); } Ok(()) }); }
         let child = k.spawn().map_err(|e| format!("Could not start {}: {e}", c.program.display()))?;
         drop(k);
         drop(slave);
@@ -245,7 +245,7 @@ mod tests {
         t.resize(30, 100);
         t.send("stty size\r"); wait(&mut t, "30 100");
         // Ctrl+C stops the program, not the shell.
-        t.send("sleep 60\r"); std::thread::sleep(Duration::from_millis(300)); t.send(encode(Key::C, Modifiers::CTRL, false).unwrap());
+        t.send("echo go-$((1+2)); sleep 60\r"); wait(&mut t, "go-3"); std::thread::sleep(Duration::from_millis(300)); t.send(encode(Key::C, Modifiers::CTRL, false).unwrap());
         t.send("echo after-$((1+1))\r"); wait(&mut t, "after-2");
         // A program asking where the cursor is gets an answer.
         t.send("printf '\\033[6n'; IFS= read -r -s -d R x; echo; echo \"got-${#x}-${x#?}\"\r"); wait(&mut t, "-["); assert!(!t.text().contains("got-0"), "{}", t.text());
