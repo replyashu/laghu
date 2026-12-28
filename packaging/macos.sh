@@ -7,12 +7,25 @@ CARGO_TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ferrostudio-build.XXXXXX")
 export CARGO_TARGET_DIR
 trap 'rm -rf "$CARGO_TARGET_DIR"' EXIT
 trap 'exit 1' HUP INT TERM
+# Error messages in the program name source files. These flags keep the user name and folders of this computer out of them.
+# The most exact folder comes last, because the last match counts. The odd separator allows spaces in paths.
+sep=$(printf '\037')
+flags=""
+add() { [ -z "$1" ] || flags="${flags:+$flags$sep}--remap-path-prefix=$1=$2"; }
+add "$HOME" /home
+add "${RUSTUP_HOME:-$HOME/.rustup}" /rustup
+add "${CARGO_HOME:-$HOME/.cargo}" /cargo
+add "$PWD" /ferrostudio
+add "$CARGO_TARGET_DIR" /build
+add "$(cd "$CARGO_TARGET_DIR" && pwd -P)" /build
+export CARGO_ENCODED_RUSTFLAGS="$flags"
 cargo build --release --locked
+if strings "$CARGO_TARGET_DIR/release/ferrostudio" | grep -F -q -e "$HOME" -e "/Users/$(id -un)"; then echo "The program still contains a path of this computer." >&2; exit 1; fi
 app=dist/FerroStudio.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$CARGO_TARGET_DIR/release/ferrostudio" "$app/Contents/MacOS/"
-cp packaging/icon.icns "$app/Contents/Resources/"
+cp packaging/icon.icns LICENSE THIRD_PARTY_NOTICES "$app/Contents/Resources/"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

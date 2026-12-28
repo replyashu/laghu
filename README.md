@@ -1,5 +1,7 @@
 # FerroStudio
 
+**This is an unofficial beta.** It is not made by, connected with or approved by Google. It has been tested only on Macs with Apple chips, with an emulator and small sample projects, and not on a physical phone. Keep your projects in Git while you try it.
+
 A small native Android IDE written in Rust. The program is one binary of about 6.5 MB, with no JVM or browser engine inside.
 
 It drives the same tools Android Studio does: your project's Gradle wrapper, `adb`, the emulator and `sdkmanager`. Those are separate downloads, and they need the same disk space with any IDE.
@@ -104,4 +106,8 @@ Signed files go to the module's `release` folder. Passwords are passed to Google
 
 Some tests need a built sample app, an emulator, a language server or the network, and are skipped by default. They are marked `#[ignore]`, and their comments say what to set.
 
-Gradle's wrapper files in `assets/` are from the Gradle project, under the Apache License 2.0.
+## License
+
+FerroStudio is under the Apache License 2.0, see `LICENSE`. The software and fonts inside the app belong to their authors and are listed with their licenses in `THIRD_PARTY_NOTICES`. After changing dependencies, `packaging/notices.py` writes that file again and stops at a license that asks for more than a notice. Gradle's wrapper files in `assets/` are from the Gradle project, under the Apache License 2.0.
+
+Android, Android Studio and Kotlin are names of their owners and are used here only to say what the program works with.
