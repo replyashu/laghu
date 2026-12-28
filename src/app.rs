@@ -7,7 +7,7 @@ use crate::project::{self, Hit, Index, Module, Problem, Symbol};
 use crate::sdk::{self, Device, Package, Tools};
 use crate::templates::Template;
 use crate::lsp::{self, Ask, J, Out};
-use crate::{apk, layout, logcat, sign};
+use crate::{apk, layout, logcat, profile, sign};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,18 +18,19 @@ use std::time::{Duration, Instant};
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
     Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>), Lsp(&'static str, u64, Option<J>),
+    Cpu(u64, Result<profile::Cpu, String>), Heap(u64, Result<profile::Heap, String>),
 }
 
 /// What a running process is for, and what follows if it succeeds.
 pub enum Work {
     Build(After), Install { serial: String, app: String, debug: bool }, Launch,
-    Logcat(String), #[cfg_attr(unix, allow(dead_code))] Terminal, Sdk { refresh: bool }, Emulator,
+    Logcat(String), #[cfg_attr(unix, allow(dead_code))] Terminal, Sdk { refresh: bool }, Emulator, Profile,
 }
 #[derive(Clone)]
 pub enum After { Nothing, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug }
+pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug, Profile }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side { Files, Structure, Git }
 
@@ -111,7 +112,15 @@ pub struct Debug {
     pub vars: Vec<Var>, pub kids: HashMap<u64, Vec<Var>>, pub open: HashSet<String>, pub watches: Vec<String>, pub seen: Vec<(String, Result<Var, String>)>, pub watch_input: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Prof { #[default] Live, Cpu, Memory }
+#[derive(Default)]
+pub struct Profiler {
+    pub view: Prof, pub live: profile::Live, pub app: String, pub serial: String, out: Console, pub busy: String, turn: u64,
+    pub cpu: Option<profile::Cpu>, pub thread: usize, pub zoom: Vec<usize>, pub heap: Option<profile::Heap>, pub dump: Option<PathBuf>, pub filter: String, pub sort: u8,
+}
 pub struct App {
+    pub prof: Profiler,
     #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
     pub lsp: HashMap<&'static str, lsp::Server>, lsp_turn: u64,
     pub dbg: Debug,
@@ -144,7 +153,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -233,6 +242,9 @@ impl App {
         self.save_breaks();
         self.debug(Req::Detach);
         self.stop_analysis();
+        self.stop_profile();
+        self.forget_dump();
+        self.prof = Profiler { turn: self.prof.turn + 1, ..Default::default() };
         self.buffers.clear();
         self.active = 0;
         self.problems.clear();
@@ -437,6 +449,7 @@ impl App {
                 self.redetect();
                 if refresh { self.list_packages() }
             }
+            Work::Profile => if code != 0 { self.notify("The live graphs stopped, because the device went away.", true) },
             Work::Emulator => if code != 0 { self.notify("The emulator stopped with an error. See the Devices panel.", true) },
             Work::Logcat(_) => {}
         }
@@ -461,6 +474,7 @@ impl App {
                         let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
                         for l in self.build.feed(&t) { if let Some(p) = project::problem(&l, &root) && !self.problems.contains(&p) { self.problems.push(p) } }
                     }
+                    Some(Work::Profile) => { for l in self.prof.out.feed(&t) { self.prof.live.line(&l); } self.prof.out.clear_done() }
                     Some(Work::Terminal) => { self.term.feed(&t); }
                     Some(Work::Sdk { .. } | Work::Emulator) => { self.sdk_out.feed(&t); }
                     Some(Work::Logcat(s)) if *s == self.serial => {
@@ -494,6 +508,14 @@ impl App {
                 Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
                 Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
                 Msg::Debug(t, e) => if t == self.dbg.turn { self.debug_event(e) },
+                Msg::Cpu(t, r) => if t == self.prof.turn {
+                    self.prof.busy.clear();
+                    match r { Ok(c) if c.samples == 0 => self.notify("The app did nothing while recording, so there is nothing to show.", true), Ok(c) => { (self.prof.view, self.prof.thread) = (Prof::Cpu, 0); self.prof.zoom.clear(); self.prof.cpu = Some(c) } Err(e) => self.notify(e, true) }
+                },
+                Msg::Heap(t, r) => if t == self.prof.turn {
+                    self.prof.busy.clear();
+                    match r { Ok(h) => { self.prof.view = Prof::Memory; self.prof.heap = Some(h) } Err(e) => { self.forget_dump(); self.notify(e, true) } }
+                },
                 Msg::Lsp(l, t, m) => if t == self.lsp_turn { self.lsp_event(l, m) },
                 Msg::Signed(Ok((p, sum))) => {
                     self.build_label = format!("Signed {}", p.file_name().unwrap_or_default().to_string_lossy());
@@ -700,7 +722,7 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
+            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
                 let n = if p == Pane::Problems && !self.all_problems().is_empty() { format!("{n} {}", self.all_problems().len()) } else { n.to_string() };
@@ -854,6 +876,50 @@ impl App {
 
 fn lang_key(l: crate::syntax::Lang) -> Option<&'static str> { match l { crate::syntax::Lang::Kotlin => Some("kotlin"), crate::syntax::Lang::Java => Some("java"), _ => None } }
 
+// ---- Profiler ----
+impl App {
+    pub fn profiling(&self) -> bool { self.jobs.values().any(|(w, _)| matches!(w, Work::Profile)) }
+    pub fn start_profile(&mut self) {
+        let Some((adb, serial, app)) = self.app_on_device() else { return };
+        self.stop_profile();
+        (self.prof.live, self.prof.out) = (profile::Live::default(), Console::default());
+        (self.prof.serial, self.prof.app) = (serial.clone(), app.clone());
+        self.spawn(Work::Profile, sdk::adb(&adb, &serial, &["shell", &profile::script(&app)]));
+    }
+    pub fn stop_profile(&mut self) {
+        let ids: Vec<JobId> = self.jobs.iter().filter(|(_, (w, _))| matches!(w, Work::Profile)).map(|(i, _)| *i).collect();
+        for i in ids { if let Some((_, j)) = self.jobs.remove(&i) { j.stop() } }
+    }
+    pub fn record_cpu(&mut self, secs: u32) {
+        let Some((adb, serial, app)) = self.app_on_device() else { return };
+        self.prof.turn += 1;
+        let t = self.prof.turn;
+        self.prof.busy = format!("Recording {secs} seconds. Use the app now.");
+        self.task(move || Msg::Cpu(t, profile::record(&adb, &serial, &app, secs)));
+    }
+    pub fn dump_heap(&mut self) {
+        let Some((adb, serial, app)) = self.app_on_device() else { return };
+        self.prof.turn += 1;
+        let t = self.prof.turn;
+        self.prof.busy = "Reading the app's memory".into();
+        self.forget_dump();
+        let f = std::env::temp_dir().join(format!("ferrostudio-{}-{t}.hprof", std::process::id()));
+        self.prof.dump = Some(f.clone());
+        self.task(move || Msg::Heap(t, profile::dump(&adb, &serial, &app, &f)));
+    }
+    /// A dump holds whatever the app had in memory, so it is not left lying around.
+    fn forget_dump(&mut self) { self.prof.heap = None; if let Some(f) = self.prof.dump.take() { let _ = std::fs::remove_file(f); } }
+    /// Opens the source of a name such as `com.example.Foo.bar`, if it is in this project.
+    pub fn open_method(&mut self, name: &str) {
+        let mut parts = name.rsplit('.');
+        let (m, c) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let c = c.split('$').next().unwrap_or(c);
+        let Some(p) = &self.project else { return };
+        let s = p.index.symbols.iter().find(|s| s.name == m && (s.container.ends_with(c) || s.file.file_stem().is_some_and(|f| f == c || c.strip_suffix("Kt").is_some_and(|c| f == c))));
+        match s.map(|s| (s.file.clone(), s.line)) { Some((f, l)) => self.open_file(&f, Some((l, 1))), None => self.notify(format!("{name} is not in this project's source."), false) }
+    }
+}
+
 // ---- Code analysis through language servers ----
 impl App {
     pub fn start_analysis(&mut self) {
@@ -1000,11 +1066,15 @@ impl App {
         self.dbg.on = Some(Session::start(t, first, move |e| { let _ = tx.send(Msg::Debug(turn, e)); ctx.request_repaint(); }));
         self.pane = Some(Pane::Debug);
     }
+    /// adb, the chosen device and the id of the chosen module's app.
+    pub fn app_on_device(&mut self) -> Option<(PathBuf, String, String)> {
+        let m = self.current_module()?;
+        let Some((_, app)) = project::built_apk(&m, &self.variant) else { self.notify("Build the app once first, so its application id is known.", true); return None };
+        let Some(adb) = self.tools.adb().filter(|_| !self.serial.is_empty()) else { self.notify("No device is ready.", true); self.pane = Some(Pane::Devices); return None };
+        Some((adb, self.serial.clone(), app))
+    }
     pub fn attach_debug(&mut self) {
-        let Some(m) = self.current_module() else { return };
-        let Some((_, app)) = project::built_apk(&m, &self.variant) else { self.notify("Build the app once first, so its application id is known.", true); return };
-        let Some(adb) = self.tools.adb().filter(|_| !self.serial.is_empty()) else { self.notify("No device is ready.", true); self.pane = Some(Pane::Devices); return };
-        let serial = self.serial.clone();
+        let Some((adb, serial, app)) = self.app_on_device() else { return };
         self.start_debug(Target::Attach { adb, serial: serial.clone(), app: app.clone() }, serial, app);
     }
     pub fn stop_debugged_app(&mut self) {
@@ -1100,6 +1170,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for (_, j) in self.jobs.values() { j.stop() }
         self.lsp.clear();
+        self.forget_dump();
         #[cfg(unix)]
         self.terms.clear();
         self.save_breaks();
@@ -1372,5 +1443,52 @@ mod tests {
         assert!(w.app.terms[0].ended.is_none());
         w.app.terms.clear();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Profiles a running app that is busy, uses the network and leaks an activity. Run with FS_SERIAL and FS_SRC set.
+    #[test] #[ignore] fn profiling_through_the_window() {
+        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists() || d.join("settings.gradle").exists()).unwrap().to_path_buf();
+        let serial = std::env::var("FS_SERIAL").unwrap();
+        let mut w = open(&root);
+        w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
+        w.app.serial = serial.clone();
+        let adb = w.app.tools.adb().unwrap();
+        let sh = |c: &str| sdk::adb(&adb, &serial, &["shell", c]).output().unwrap_or_default();
+        w.app.pane = Some(Pane::Profile);
+        for _ in 0..3 { w.frame(vec![]) }
+        let (x, y) = w.find("Start graphs"); w.click(x, y);
+        w.until("graphs", |w| w.app.prof.live.points.back().is_some_and(|p| p.cpu > 1.0 && p.total > 10_000 && p.java > 0 && p.rx > 1000.0));
+        w.until("drawn", |w| w.text.contains("last five minutes") && w.text.contains("Network  in"));
+        println!("{:?}", w.app.prof.live.points.back());
+        w.app.record_cpu(5);
+        w.until("recording", |w| w.app.prof.busy.is_empty());
+        assert!(w.app.prof.cpu.is_some(), "{:?}", w.app.note.as_ref().map(|n| &n.0));
+        for _ in 0..3 { w.frame(vec![]) }
+        let c = w.app.prof.cpu.as_ref().unwrap();
+        println!("{} samples, {:?}", c.samples, &c.hot[..4]);
+        assert!(c.hot[0].0.ends_with("Worker.spin") && c.threads[0].name.starts_with("busy") && w.text.contains("Busiest code"));
+        // Zooming in on a call and back out.
+        let bar = w.spots.iter().find(|s| s.0.ends_with("Worker.outer")).map(|s| s.1).unwrap();
+        w.click(bar.x, bar.y); w.frame(vec![]);
+        assert!(!w.app.prof.zoom.is_empty());
+        let (x, y) = w.find("Show all"); w.click(x, y);
+        assert!(w.app.prof.zoom.is_empty());
+        w.app.open_method("dev.ferrostudio.scratch.Worker.spin");
+        w.frame(vec![]);
+        let b = &w.app.buffers[w.app.active];
+        assert!(b.path.ends_with("LeakActivity.kt") && b.line_col().0 > 5, "{} {:?} {:?}", b.path.display(), b.line_col(), w.app.note.as_ref().map(|n| &n.0));
+        w.app.dump_heap();
+        w.until("heap", |w| w.app.prof.busy.is_empty());
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(w.text.contains("LeakActivity was closed but still holds") && w.text.contains("Keeper.kept (static)"), "{}", w.text);
+        let dump = w.app.prof.dump.clone().unwrap();
+        assert!(dump.exists());
+        eframe::App::on_exit(&mut w.app, None);
+        assert!(!dump.exists());
+        // Nothing stays behind on the device: no files, and the reading loop ends.
+        assert_eq!(sh("ls /data/local/tmp | grep ferrostudio"), "");
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(sh("ps -A -o ARGS | grep '[p]idof dev.ferrostudio'").trim(), "");
     }
 }

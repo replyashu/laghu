@@ -10,6 +10,7 @@ mod logcat;
 mod lsp;
 mod panels;
 mod proc;
+mod profile;
 mod project;
 mod sdk;
 mod sign;

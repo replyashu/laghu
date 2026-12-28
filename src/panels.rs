@@ -5,8 +5,10 @@ use crate::proc::{Cmd, Console};
 use crate::project::{self, fuzzy};
 use crate::syntax::Lang;
 use crate::templates::{self, Template};
+use crate::apk::size;
+use crate::profile::{Node, Point};
 use crate::{apk, logcat, lsp, sdk, sign};
-use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, Stroke, vec2};
 use std::path::{Path, PathBuf};
 
 fn rel(p: &Path, root: &Path) -> String { p.strip_prefix(root).unwrap_or(p).display().to_string() }
@@ -209,6 +211,7 @@ impl App {
             Pane::Search => self.search_pane(ui),
             Pane::Apk => self.apk_pane(ui),
             Pane::Debug => self.debug_pane(ui),
+            Pane::Profile => self.profile_pane(ui),
             Pane::Diff => {
                 ui.strong(&self.diff.0);
                 let lines: Vec<&str> = self.diff.1.lines().collect();
@@ -221,6 +224,98 @@ impl App {
         }
     }
 
+    fn profile_pane(&mut self, ui: &mut egui::Ui) {
+        let (on, busy) = (self.profiling(), !self.prof.busy.is_empty());
+        ui.horizontal(|ui| {
+            for (v, t) in [(Prof::Live, "Live"), (Prof::Cpu, "CPU recording"), (Prof::Memory, "Memory")] { ui.selectable_value(&mut self.prof.view, v, t); }
+            ui.separator();
+            if on { if ui.button("Stop graphs").clicked() { self.stop_profile() } } else if ui.button("Start graphs").clicked() { self.prof.view = Prof::Live; self.start_profile() }
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.menu_button("Record CPU", |ui| for s in [5, 10, 30] { if ui.button(format!("{s} seconds")).clicked() { self.record_cpu(s) } });
+                if ui.button("Dump memory").on_hover_text("Pauses the app for a moment").clicked() { self.dump_heap() }
+            });
+            if busy { ui.spinner(); ui.label(&self.prof.busy); }
+        });
+        ui.separator();
+        match self.prof.view { Prof::Live => self.live_graphs(ui, on), Prof::Cpu => self.cpu_view(ui), Prof::Memory => self.heap_view(ui) }
+    }
+    fn live_graphs(&mut self, ui: &mut egui::Ui, on: bool) {
+        let l = &self.prof.live;
+        if l.points.is_empty() { ui.weak(if on { "Waiting for the first reading." } else { "Start the graphs to see how much CPU, memory and network the app uses." }); return }
+        ui.weak(if l.pid == 0 { format!("{} is not running.", self.prof.app) } else { format!("{} · process {} · last five minutes", self.prof.app, l.pid) });
+        let p = l.points.back().copied().unwrap_or_default();
+        let mb = |kb: u32| kb as f32 / 1024.0;
+        let h = ((ui.available_height() - 78.0) / 3.0).max(36.0);
+        let (a, b, c) = (crate::app::ACCENT, Color32::from_rgb(0x5b, 0x9b, 0xd5), Color32::from_rgb(0x7d, 0xa8, 0x5c));
+        let get = |f: fn(&Point) -> f32| l.points.iter().map(f).collect::<Vec<f32>>();
+        let most = |v: &[Vec<f32>], min: f32| v.iter().flatten().fold(min, |a, b| a.max(*b)) * 1.1;
+        ui.label(format!("CPU  app {:.0}%  ·  rest of the device {:.0}%", p.cpu, p.other));
+        graph(ui, h, 100.0, &[(get(|p| p.cpu + p.other), ui.visuals().weak_text_color()), (get(|p| p.cpu), a)]);
+        ui.label(format!("Memory  {:.0} MB  ·  Java {:.1}  ·  native {:.1}  ·  graphics {:.1}", mb(p.total), mb(p.java), mb(p.native), mb(p.graphics)));
+        let v = [get(|p| p.total as f32), get(|p| p.java as f32), get(|p| p.native as f32)];
+        let top = most(&v, 1024.0);
+        let [t, j, n] = v;
+        graph(ui, h, top, &[(t, a), (j, b), (n, c)]);
+        ui.label(format!("Network  in {}/s  ·  out {}/s", size(p.rx as u64), size(p.tx as u64)));
+        let v = [get(|p| p.rx), get(|p| p.tx)];
+        let top = most(&v, 1024.0);
+        let [i, o] = v;
+        graph(ui, h, top, &[(i, b), (o, c)]);
+    }
+    fn cpu_view(&mut self, ui: &mut egui::Ui) {
+        let Some(c) = &self.prof.cpu else { ui.weak("Record the CPU to see which code the app spends its time in."); return };
+        let mut open = None;
+        let (mut thread, mut zoom) = (self.prof.thread.min(c.threads.len() - 1), self.prof.zoom.clone());
+        let all = c.samples as f32;
+        ui.columns(2, |col| {
+            let ui = &mut col[0];
+            ui.horizontal(|ui| {
+                let name = |n: &Node| format!("{}  {:.0}%", n.name, n.total as f32 / all * 100.0);
+                egui::ComboBox::from_id_salt("cpu thread").selected_text(name(&c.threads[thread])).width(230.0).show_ui(ui, |ui| for (i, t) in c.threads.iter().enumerate() { if ui.selectable_label(i == thread, name(t)).clicked() { thread = i; zoom.clear() } });
+                if !zoom.is_empty() && ui.button("Show all").clicked() { zoom.clear() }
+                ui.weak(format!("{} samples in {} s", c.samples, c.secs));
+            });
+            egui::ScrollArea::vertical().id_salt("flame").auto_shrink([false, false]).show(ui, |ui| flame(ui, &c.threads[thread], &mut zoom));
+            let ui = &mut col[1];
+            ui.horizontal(|ui| { ui.strong("Busiest code"); ui.add(egui::TextEdit::singleline(&mut self.prof.filter).hint_text("Filter").desired_width(160.0)); });
+            let q = self.prof.filter.to_lowercase();
+            let rows: Vec<&(String, u32, u32)> = c.hot.iter().filter(|h| h.0.to_lowercase().contains(&q)).collect();
+            ui.weak(" itself  with calls");
+            egui::ScrollArea::both().id_salt("hot").auto_shrink([false, false]).show_rows(ui, 18.0, rows.len(), |ui, r| for (n, own, total) in &rows[r] {
+                if ui.add(egui::Button::new(RichText::new(format!("{:>6.1}% {:>9.1}%  {n}", *own as f32 / all * 100.0, *total as f32 / all * 100.0)).monospace()).frame(false).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text("Click to open the source").clicked() { open = Some(n.clone()) }
+            });
+        });
+        (self.prof.thread, self.prof.zoom) = (thread, zoom);
+        if let Some(n) = open { self.open_method(&n) }
+    }
+    fn heap_view(&mut self, ui: &mut egui::Ui) {
+        let Some(h) = &self.prof.heap else { ui.weak("Dump the memory to see what fills it, and which closed activities were never released."); return };
+        let mut save = false;
+        ui.horizontal(|ui| {
+            ui.strong(format!("{} in {} objects", size(h.bytes), h.objects));
+            ui.add(egui::TextEdit::singleline(&mut self.prof.filter).hint_text("Filter").desired_width(160.0));
+            save = ui.button("Save dump…").on_hover_text("It can hold private data from the app").clicked();
+        });
+        ui.columns(2, |col| {
+            let ui = &mut col[0];
+            if h.leaks.is_empty() { ui.weak("No closed activity is still in memory."); }
+            egui::ScrollArea::both().id_salt("leaks").auto_shrink([false, false]).show(ui, |ui| for (i, l) in h.leaks.iter().enumerate() {
+                let name = l.name.rsplit('.').next().unwrap_or(&l.name);
+                egui::CollapsingHeader::new(RichText::new(format!("{name} was closed but still holds {}", size(l.retained))).color(ui.visuals().error_fg_color)).id_salt(("leak", i)).default_open(i == 0).show(ui, |ui| { ui.weak("Kept in memory by, nearest first:"); for p in l.path.iter().rev() { ui.add(egui::Label::new(RichText::new(p).monospace()).wrap_mode(egui::TextWrapMode::Extend)); } });
+            });
+            let ui = &mut col[1];
+            let q = self.prof.filter.to_lowercase();
+            let mut rows: Vec<&crate::profile::Class> = h.classes.iter().filter(|c| c.name.to_lowercase().contains(&q)).collect();
+            match self.prof.sort { 1 => rows.sort_by_key(|c| std::cmp::Reverse(c.count)), 2 => rows.sort_by_key(|c| std::cmp::Reverse(c.retained)), _ => {} }
+            ui.horizontal(|ui| { ui.weak("Sort by"); for (i, t) in ["Size", "Count", "Largest kept by one"].iter().enumerate() { ui.selectable_value(&mut self.prof.sort, i as u8, *t); } });
+            egui::ScrollArea::both().id_salt("classes").auto_shrink([false, false]).show_rows(ui, 18.0, rows.len(), |ui, r| for c in &rows[r] {
+                ui.add(egui::Label::new(RichText::new(format!("{:>10} {:>8} × {:>10}  {}", size(c.shallow), c.count, size(c.retained), c.name)).monospace()).wrap_mode(egui::TextWrapMode::Extend));
+            });
+        });
+        if save && let Some(f) = self.prof.dump.clone() && let Some(to) = rfd::FileDialog::new().set_file_name("memory.hprof").save_file() {
+            match std::fs::copy(&f, &to) { Ok(_) => self.notify(format!("Saved {}", to.display()), false), Err(e) => self.notify(e.to_string(), true) }
+        }
+    }
     fn debug_pane(&mut self, ui: &mut egui::Ui) {
         let (on, paused, up) = (self.dbg.on.is_some(), self.dbg.paused, self.dbg.attached);
         ui.horizontal(|ui| {
@@ -850,5 +945,48 @@ mod tests {
         assert!(starter(Path::new("/p/app/src/main/java/com/a/b/Foo.kt")).starts_with("package com.a.b\n\nclass Foo"));
         assert!(starter(Path::new("/p/res/layout/a.xml")).contains("LinearLayout"));
         assert_eq!(starter(Path::new("/p/notes.txt")), "");
+    }
+}
+
+/// Lines over time, newest on the right.
+fn graph(ui: &mut egui::Ui, h: f32, top: f32, lines: &[(Vec<f32>, Color32)]) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+    let p = ui.painter().with_clip_rect(r);
+    p.rect_filled(r, 2, ui.visuals().extreme_bg_color);
+    for (v, c) in lines {
+        let pts: Vec<egui::Pos2> = v.iter().rev().enumerate().map(|(i, y)| egui::pos2(r.right() - i as f32 * r.width() / 299.0, r.bottom() - 1.0 - (y / top).clamp(0.0, 1.0) * (r.height() - 2.0))).collect();
+        p.line(pts, Stroke::new(1.5, *c));
+    }
+}
+
+/// Calls as nested bars, as wide as their share of the time. Clicking one fills the width with it.
+fn flame(ui: &mut egui::Ui, root: &Node, zoom: &mut Vec<usize>) {
+    const H: f32 = 18.0;
+    let mut top = vec![root];
+    for i in zoom.iter() { match top.last().and_then(|n| n.kids.get(*i)) { Some(k) => top.push(k), None => break } }
+    fn depth(n: &Node) -> usize { 1 + n.kids.iter().map(depth).max().unwrap_or(0) }
+    let rows = top.len() - 1 + depth(top[top.len() - 1]);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), rows as f32 * H), egui::Sense::click());
+    let at = resp.hover_pos();
+    let mut hit: Option<(Vec<usize>, &Node)> = None;
+    let mut todo: Vec<(&Node, f32, f32, usize, Vec<usize>)> = top.iter().enumerate().map(|(d, n)| (*n, r.left(), r.width(), d, zoom[..d].to_vec())).collect();
+    let last = top.len() - 1;
+    let p = ui.painter().with_clip_rect(ui.clip_rect());
+    while let Some((n, x, w, d, path)) = todo.pop() {
+        let b = egui::Rect::from_min_size(egui::pos2(x, r.top() + d as f32 * H), vec2(w - 0.5, H - 1.0));
+        if at.is_some_and(|m| b.contains(m)) { hit = Some((path.clone(), n)) }
+        if b.bottom() > ui.clip_rect().top() && b.top() < ui.clip_rect().bottom() {
+            // The device's own code is grey, so the app's stands out.
+            let sys = ["android.", "androidx.", "java.", "javax.", "kotlin", "com.android.", "dalvik.", "libcore.", "sun.", "art::", "["].iter().any(|s| n.name.starts_with(s)) || !n.name.contains('.');
+            p.rect_filled(b, 2, if sys { ui.visuals().widgets.inactive.bg_fill } else { crate::app::ACCENT.gamma_multiply(0.55) });
+            if w > 30.0 { p.with_clip_rect(b.intersect(ui.clip_rect())).text(b.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, &n.name, egui::FontId::proportional(11.5), ui.visuals().text_color()); }
+        }
+        if d < last { continue }
+        let mut kx = x;
+        for (i, k) in n.kids.iter().enumerate() { let kw = w * k.total as f32 / n.total as f32; if kw >= 1.0 { let mut q = path.clone(); q.push(i); todo.push((k, kx, kw, d + 1, q)) } kx += kw }
+    }
+    if let Some((path, n)) = hit {
+        if resp.clicked() { *zoom = path }
+        resp.on_hover_text(format!("{}\n{:.1}% of this thread, {:.1}% in itself", n.name, n.total as f32 / root.total as f32 * 100.0, n.own as f32 / root.total as f32 * 100.0));
     }
 }

@@ -110,6 +110,8 @@ impl Job {
 pub struct Console { pub lines: Vec<String>, open: bool, cr: bool, esc: Option<String> }
 
 impl Console {
+    /// Drops finished lines but keeps one that is still arriving.
+    pub fn clear_done(&mut self) { let keep = self.open as usize; let n = self.lines.len().saturating_sub(keep); self.lines.drain(..n); }
     pub fn clear(&mut self) { *self = Console::default() }
     pub fn line(&mut self, s: impl Into<String>) { self.lines.push(s.into()); self.open = false; self.cr = false; }
     /// Appends output and returns the lines it completed.
