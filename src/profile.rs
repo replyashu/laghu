@@ -12,13 +12,13 @@ pub struct Point { pub cpu: f32, pub other: f32, pub java: u32, pub native: u32,
 #[derive(Default)]
 pub struct Live { pub points: VecDeque<Point>, pub pid: u32, last: Option<(u64, u64, u64)>, net: Option<(u64, u64, f64)>, block: Vec<String> }
 
-/// A loop for the device's shell. It ends by itself once nobody reads it.
+/// A loop for the device's shell. Its input closes when FerroStudio ends in any way, and then `read` fails with 1 instead of waiting a second.
 pub fn script(app: &str) -> String {
     format!(r#"n=0; while true; do p=$(pidof {app}); p=${{p%% *}}; echo "@pid $p"; echo "@up $(cat /proc/uptime)"; if [ -n "$p" ]; then
 echo "@stat $(cat /proc/$p/stat)"; head -1 /proc/stat; u=$(stat -c %u /proc/$p)
 if [ $((n % 2)) = 0 ]; then echo "@net $u"; {{ dumpsys connectivity trafficcontroller; dumpsys netstats; }} 2>/dev/null | grep -E "^ *$u [0-9]+ [0-9]+ [0-9]+ [0-9]+ *$" | head -1; fi
 if [ $((n % 3)) = 0 ]; then dumpsys meminfo -s $p | grep -E "Java Heap:|Native Heap:|Graphics:|TOTAL"; fi
-fi; echo "@end" || exit; n=$((n+1)); sleep 1; done"#)
+fi; echo "@end" || exit; n=$((n+1)); read -t 1 x; [ $? = 1 ] && exit; done"#)
 }
 
 impl Live {
