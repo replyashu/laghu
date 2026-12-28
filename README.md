@@ -28,7 +28,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Inspect | The views on screen over a screenshot, the private files of the app, and its SQLite databases with editing and SQL. Files and databases need a debug build, and every change asks first |
 | Release | Create a signing key, build a signed APK or app bundle (Build, then Build signed release) |
 | Devices | List devices, create and start emulators, take screenshots |
-| Layouts | Live XML layout preview (approximate), click a view to jump to its code |
+| Layouts | Live XML layout preview (approximate), click a view to jump to its code. **Edit layout** adds a palette to drag views from, moving and resizing with the mouse, and the attributes and constraints of the selected view. Edits keep the formatting of the file and can be undone |
 | Compose | Draws a `@Preview` on the chosen phone or emulator and shows the picture beside the code. Needs a debug build with `androidx.compose.ui:ui-tooling`, which new Compose projects have |
 | Other | SDK package manager, APK analyzer, Git status, diff, commit, pull and push |
 | Terminal | Real shells in tabs, with colours, history, mouse selection and full-screen programs such as `vim` |
@@ -37,7 +37,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 
 - Debugger extras: conditional breakpoints, changing values while paused, running methods from a watch, and C++ code
 - Profiler extras: energy use, single network requests, tracking each allocation, and system traces
-- Drag-and-drop layout editing
+- Drawing constraints with the mouse, chains and guidelines in the layout editor. Styles, themes and custom views are not drawn in its preview
 - Compose previews without a device, and the settings inside `@Preview(...)` such as size, dark mode and language
 - Kotlin and Java analysis without a separate download. Until one is installed, completion reads declarations and class files, so it cannot infer every type, and errors appear after a build
 - Refactoring beyond renaming and what a language server offers as a fix
@@ -87,7 +87,7 @@ Signed files go to the module's `release` folder. Passwords are passed to Google
 
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `layout.rs` draws XML layouts and `design.rs` edits them. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
 
 Three tests need a built sample app, two of them also an emulator, and are skipped by default: `debugs_on_android`, `debugging_through_the_window` and `signing_through_the_window`. Their comments say what to set.
 

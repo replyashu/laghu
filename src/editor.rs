@@ -19,6 +19,8 @@ pub struct Buffer {
     pub cursor: usize, sel_from: usize,
     /// 1-based line and column to jump to on the next frame.
     pub goto: Option<(usize, usize)>,
+    /// Set when the jump comes from the layout editor. The focus then follows a frame later, and only if no field there has it.
+    calm: bool,
     popup: Option<Popup>,
     accepted: bool,
     /// The text the breakpoints were last lined up with.
@@ -60,7 +62,7 @@ impl Buffer {
         let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         if len > 5_000_000 { return Err("This file is over 5 MB, too large for the editor.".into()) }
         let text = std::fs::read_to_string(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { "This is a binary file.".into() } else { e.to_string() })?;
-        Ok(Buffer { path: path.into(), lang: Lang::of(path), saved: text.clone(), text, mtime: mtime(path), conflict: false, cursor: 0, sel_from: 0, goto: None, popup: None, accepted: false, marked: String::new(), ask: false, ask_open: false, hover: None, picked: None, remote: (0, vec![]), tip: None, rest: None, job: None })
+        Ok(Buffer { path: path.into(), lang: Lang::of(path), saved: text.clone(), text, mtime: mtime(path), conflict: false, cursor: 0, sel_from: 0, goto: None, calm: false, popup: None, accepted: false, marked: String::new(), ask: false, ask_open: false, hover: None, picked: None, remote: (0, vec![]), tip: None, rest: None, job: None })
     }
     pub fn dirty(&self) -> bool { self.text != self.saved }
     pub fn name(&self) -> String { self.path.file_name().unwrap_or_default().to_string_lossy().into() }
@@ -104,6 +106,22 @@ impl Buffer {
         self.text.replace_range(a..b, with);
         let c = from + chars(with);
         self.set_cursor(ctx, c, c);
+    }
+    /// Takes over a changed text as one undo step and puts the cursor at a byte offset.
+    pub fn rewrite(&mut self, ctx: &egui::Context, text: String, at: usize) {
+        let mut s = egui::TextEdit::load_state(ctx, self.id()).unwrap_or_default();
+        let c = |i: usize| CCursor::new(egui::text::CharIndex(i));
+        let mut u = s.undoer();
+        u.add_undo(&(CCursorRange::two(c(self.sel_from), c(self.cursor)), std::mem::replace(&mut self.text, text)));
+        s.set_undoer(u);
+        egui::TextEdit::store_state(ctx, self.id(), s);
+        self.show_at(ctx, at);
+    }
+    /// Jumps to a byte offset without taking the keyboard from a field that has it.
+    pub fn show_at(&mut self, ctx: &egui::Context, at: usize) {
+        self.select(ctx, at..at);
+        self.calm = true;
+        ctx.request_repaint();
     }
     pub fn select(&mut self, ctx: &egui::Context, bytes: std::ops::Range<usize>) {
         let a = chars(&self.text[..bytes.start]);
@@ -273,8 +291,8 @@ impl Buffer {
             let at = (at + (c.max(1) - 1).min(len)).min(chars(&self.text));
             // Keep a selection made by find.
             if self.cursor != at || self.sel_from == at { self.set_cursor(&ctx, at, at) }
-            ctx.memory_mut(|m| m.request_focus(id));
-        }
+            if !self.calm { ctx.memory_mut(|m| m.request_focus(id)) }
+        } else if std::mem::take(&mut self.calm) && ctx.memory(|m| m.focused().is_none()) { ctx.memory_mut(|m| m.request_focus(id)) }
         let lines = self.text.matches('\n').count() + 1;
         let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let gutter = cw * (lines.to_string().len().max(3) as f32) + 26.0;
@@ -422,7 +440,7 @@ mod tests {
     fn buf(name: &str, s: &str) -> (Buffer, egui::Context) {
         let at = chars(&s[..s.find('|').unwrap()]);
         let t = s.replace('|', "");
-        (Buffer { path: name.into(), lang: Lang::of(Path::new(name)), saved: t.clone(), text: t, mtime: None, conflict: false, cursor: at, sel_from: at, goto: None, popup: None, accepted: false, marked: String::new(), ask: false, ask_open: false, hover: None, picked: None, remote: (0, vec![]), tip: None, rest: None, job: None }, egui::Context::default())
+        (Buffer { path: name.into(), lang: Lang::of(Path::new(name)), saved: t.clone(), text: t, mtime: None, conflict: false, cursor: at, sel_from: at, goto: None, calm: false, popup: None, accepted: false, marked: String::new(), ask: false, ask_open: false, hover: None, picked: None, remote: (0, vec![]), tip: None, rest: None, job: None }, egui::Context::default())
     }
     fn at(b: &Buffer) -> String { let mut t = b.text.clone(); t.insert(byte(&t, b.cursor), '|'); t }
     #[test] fn enter_indents() {

@@ -1,24 +1,34 @@
 //! Approximate preview of XML layouts: common views, LinearLayout, FrameLayout and ConstraintLayout.
+use crate::design::{self, Edit, Spot, What};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
-pub struct View { pub tag: String, pub attrs: HashMap<String, String>, pub kids: Vec<View>, pub line: usize }
+pub struct View { pub tag: String, pub attrs: HashMap<String, String>, pub kids: Vec<View>, pub at: usize, pub end: usize }
 
 pub fn parse(src: &str) -> Result<View, String> {
     let d = roxmltree::Document::parse(src).map_err(|e| e.to_string())?;
-    fn conv(d: &roxmltree::Document, n: roxmltree::Node) -> View {
+    fn conv(n: roxmltree::Node) -> View {
         View {
             tag: n.tag_name().name().rsplit('.').next().unwrap_or("").into(),
             attrs: n.attributes().map(|a| (a.name().to_string(), a.value().to_string())).collect(),
-            kids: n.children().filter(|c| c.is_element()).map(|c| conv(d, c)).collect(),
-            line: d.text_pos_at(n.range().start).row as usize,
+            kids: n.children().filter(|c| c.is_element()).map(|c| conv(c)).collect(),
+            at: n.range().start,
+            end: n.range().end,
         }
     }
-    let mut v = conv(&d, d.root_element());
+    let mut v = conv(d.root_element());
     if v.tag == "layout" { v = v.kids.into_iter().find(|k| k.tag != "data").ok_or("The layout is empty.")? }
     Ok(v)
 }
+
+/// What can hold each side of a view (left, top, right, bottom), and which side of the target it goes to.
+pub const EDGES: [&[(&str, u8)]; 4] = [
+    &[("layout_constraintStart_toStartOf", 0), ("layout_constraintStart_toEndOf", 2), ("layout_constraintLeft_toLeftOf", 0), ("layout_constraintLeft_toRightOf", 2), ("layout_alignParentStart", 0), ("layout_alignParentLeft", 0), ("layout_toEndOf", 2), ("layout_toRightOf", 2), ("layout_alignStart", 0), ("layout_alignLeft", 0)],
+    &[("layout_constraintTop_toTopOf", 1), ("layout_constraintTop_toBottomOf", 3), ("layout_constraintBaseline_toBaselineOf", 1), ("layout_alignParentTop", 1), ("layout_below", 3), ("layout_alignTop", 1)],
+    &[("layout_constraintEnd_toEndOf", 2), ("layout_constraintEnd_toStartOf", 0), ("layout_constraintRight_toRightOf", 2), ("layout_constraintRight_toLeftOf", 0), ("layout_alignParentEnd", 2), ("layout_alignParentRight", 2), ("layout_toStartOf", 0), ("layout_toLeftOf", 0), ("layout_alignEnd", 2), ("layout_alignRight", 2)],
+    &[("layout_constraintBottom_toBottomOf", 3), ("layout_constraintBottom_toTopOf", 1), ("layout_alignParentBottom", 3), ("layout_above", 1), ("layout_alignBottom", 3)],
+];
 
 pub struct Cx<'a> { pub res: &'a HashMap<String, String>, pub scale: f32, pub ui: &'a egui::Ui }
 
@@ -122,8 +132,7 @@ impl Cx<'_> {
     pub fn place<'v>(&self, v: &'v View, r: Rect, out: &mut Vec<(&'v View, Rect)>) {
         out.push((v, r));
         if kind(v) != Kind::Group { return }
-        let p = self.sides(v, "padding");
-        let inner = Rect::from_min_max(r.min + vec2(p[0], p[1]), (r.max - vec2(p[2], p[3])).max(r.min + vec2(p[0], p[1])));
+        let inner = self.inside(v, r);
         match v.tag.as_str() {
             "LinearLayout" | "RadioGroup" => self.linear(v, inner, out),
             "ConstraintLayout" | "RelativeLayout" | "MotionLayout" => self.constraint(v, inner, out),
@@ -171,16 +180,11 @@ impl Cx<'_> {
             for (i, k) in kids.iter().enumerate() {
                 let m = self.sides(k, "layout_margin");
                 let z = self.measure(k, r.size());
-                let edge = |names: &[(&str, u8)]| names.iter().find_map(|(n, side)| {
-                    let t = k.a(n)?;
-                    if t == "false" { return None }
-                    let q = if t == "parent" || t == "true" { r } else { *got.get(t.rsplit('/').next()?)? };
-                    Some(match side { 0 => q.left(), 1 => q.top(), 2 => q.right(), _ => q.bottom() })
-                });
-                let l = edge(&[("layout_constraintStart_toStartOf", 0), ("layout_constraintStart_toEndOf", 2), ("layout_constraintLeft_toLeftOf", 0), ("layout_constraintLeft_toRightOf", 2), ("layout_alignParentStart", 0), ("layout_alignParentLeft", 0), ("layout_toEndOf", 2), ("layout_toRightOf", 2), ("layout_alignStart", 0), ("layout_alignLeft", 0)]);
-                let e = edge(&[("layout_constraintEnd_toEndOf", 2), ("layout_constraintEnd_toStartOf", 0), ("layout_constraintRight_toRightOf", 2), ("layout_constraintRight_toLeftOf", 0), ("layout_alignParentEnd", 2), ("layout_alignParentRight", 2), ("layout_toStartOf", 0), ("layout_toLeftOf", 0), ("layout_alignEnd", 2), ("layout_alignRight", 2)]);
-                let t = edge(&[("layout_constraintTop_toTopOf", 1), ("layout_constraintTop_toBottomOf", 3), ("layout_constraintBaseline_toBaselineOf", 1), ("layout_alignParentTop", 1), ("layout_below", 3), ("layout_alignTop", 1)]);
-                let b = edge(&[("layout_constraintBottom_toBottomOf", 3), ("layout_constraintBottom_toTopOf", 1), ("layout_alignParentBottom", 3), ("layout_above", 1), ("layout_alignBottom", 3)]);
+                let edge = |side: usize| self.edge(k, side, r, &got);
+                let l = edge(0);
+                let e = edge(2);
+                let t = edge(1);
+                let b = edge(3);
                 let bias = |n: &str| k.a(n).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.5);
                 let zero = |n: &str| k.a(n).and_then(dimen) == Some(0.0);
                 let yes = |n: &str| k.a(n) == Some("true");
@@ -201,6 +205,39 @@ impl Cx<'_> {
             }
         }
         for (k, q) in kids.into_iter().zip(rects) { self.place(k, q, out) }
+    }
+
+    /// Where the edge lies that holds a side of `k`.
+    fn edge(&self, k: &View, side: usize, parent: Rect, got: &HashMap<&str, Rect>) -> Option<f32> {
+        EDGES[side].iter().find_map(|(n, to)| {
+            let t = k.a(n)?;
+            if t == "false" { return None }
+            let q = if t == "parent" || t == "true" { parent } else { *got.get(t.rsplit('/').next()?)? };
+            Some(match to { 0 => q.left(), 1 => q.top(), 2 => q.right(), _ => q.bottom() })
+        })
+    }
+    fn inside(&self, v: &View, r: Rect) -> Rect {
+        let p = self.sides(v, "padding");
+        Rect::from_min_max(r.min + vec2(p[0], p[1]), (r.max - vec2(p[2], p[3])).max(r.min + vec2(p[0], p[1])))
+    }
+    /// The container under a point that can take a view, the sibling the view would go before, and a line that shows it.
+    fn target<'v>(&self, boxes: &[(&'v View, Rect)], p: Pos2, moving: Option<&View>) -> Option<(&'v View, Rect, Option<usize>, Option<[Pos2; 2]>)> {
+        let (v, r) = boxes.iter().rev().find(|(v, r)| {
+            let Some(how) = design::place(&v.tag) else { return false };
+            r.contains(p) && !moving.is_some_and(|m| m.at <= v.at && v.at < m.end) && (how != design::Place::One || v.kids.iter().all(|k| moving.is_some_and(|m| m.at == k.at)))
+        })?;
+        let inner = self.inside(v, *r);
+        if design::place(&v.tag) != Some(design::Place::Line) { return Some((v, inner, None, None)) }
+        let down = v.a("orientation") == Some("vertical") || v.tag == "RadioGroup";
+        let kids: Vec<(&View, Rect)> = v.kids.iter().filter(|k| moving.is_none_or(|m| m.at != k.at)).filter_map(|k| boxes.iter().find(|b| b.0.at == k.at).copied()).collect();
+        let next = kids.iter().find(|(_, q)| if down { q.center().y > p.y } else { q.center().x > p.x });
+        let line = |at: f32| if down { [pos2(inner.left(), at), pos2(inner.right(), at)] } else { [pos2(at, inner.top()), pos2(at, inner.bottom())] };
+        let mark = match (next, kids.last()) {
+            (Some((_, q)), _) => line(if down { q.top() } else { q.left() }),
+            (None, Some((_, q))) => line(if down { q.bottom() } else { q.right() }),
+            _ => line(if down { inner.top() } else { inner.left() }),
+        };
+        Some((v, inner, next.map(|n| n.0.at), Some(mark)))
     }
 
     pub fn paint(&self, v: &View, r: Rect, clip: Rect) {
@@ -292,11 +329,20 @@ fn align(g: &str, z: Vec2, r: Rect, m: [f32; 4]) -> Rect {
     Rect::from_min_size(pos2(x, y), z)
 }
 
-/// Draws the preview. Returns the source line of a clicked view.
-pub fn show(ui: &mut egui::Ui, v: &View, res: &HashMap<String, String>, screen: Vec2, selected: usize) -> Option<usize> {
+/// A view that is being dragged: where the pointer took hold of it, or which sides are being resized.
+#[derive(Clone, Copy)]
+pub struct Grab { at: usize, from: Pos2, size: Option<[bool; 2]> }
+pub enum Act { Pick(usize), Edit(Edit) }
+/// The innermost view around a place in the text.
+pub fn around(v: &View, at: usize) -> Option<&View> { if v.at <= at && at < v.end { Some(v.kids.iter().find_map(|k| around(k, at)).unwrap_or(v)) } else { None } }
+pub fn parent<'v>(v: &'v View, at: usize) -> Option<&'v View> { if v.kids.iter().any(|k| k.at == at) { Some(v) } else { v.kids.iter().find_map(|k| parent(k, at)) } }
+
+const MARK: Color32 = Color32::from_rgb(0xc4, 0x53, 0x2d);
+/// Draws the preview. `grab` is given when views can be moved. Says what a click or a drag asked for.
+pub fn show(ui: &mut egui::Ui, v: &View, res: &HashMap<String, String>, screen: Vec2, selected: Option<usize>, grab: Option<&mut Option<Grab>>) -> Option<Act> {
     let avail = ui.available_size() - vec2(16.0, 16.0);
     let scale = (avail.x / screen.x).min(avail.y / screen.y).clamp(0.2, 2.0);
-    let (outer, resp) = ui.allocate_exact_size(screen * scale + vec2(16.0, 16.0), egui::Sense::click());
+    let (outer, resp) = ui.allocate_exact_size(screen * scale + vec2(16.0, 16.0), if grab.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() });
     let phone = Rect::from_min_size(outer.min + vec2(8.0, 8.0), screen * scale);
     ui.painter().rect_filled(phone, 0, Color32::from_rgb(0xfe, 0xf7, 0xff));
     let cx = Cx { res, scale, ui };
@@ -304,15 +350,76 @@ pub fn show(ui: &mut egui::Ui, v: &View, res: &HashMap<String, String>, screen: 
     let root = Rect::from_min_size(Pos2::ZERO, cx.measure(v, screen));
     cx.place(v, root, &mut boxes);
     let map = |r: Rect| Rect::from_min_size(phone.min + r.min.to_vec2() * scale, r.size() * scale);
+    let back = |p: Pos2| ((p - phone.min) / scale).to_pos2();
     for (v, r) in &boxes { cx.paint(v, map(*r), phone.intersect(ui.clip_rect())) }
     let hit = |p: Pos2| boxes.iter().rev().find(|(_, r)| map(*r).contains(p));
     let p = ui.painter().with_clip_rect(ui.clip_rect());
-    if let Some((_, r)) = boxes.iter().find(|(v, _)| v.line == selected) { p.rect_stroke(map(*r), 0, Stroke::new(2.0, Color32::from_rgb(0xc4, 0x53, 0x2d)), StrokeKind::Outside); }
+    let sel = selected.and_then(|at| boxes.iter().find(|(v, _)| v.at == at));
+    if let Some((_, r)) = sel {
+        let q = map(*r);
+        p.rect_stroke(q, 0, Stroke::new(2.0, MARK), StrokeKind::Outside);
+        if grab.is_some() { for c in [q.right_center(), q.center_bottom(), q.right_bottom()] { p.rect_filled(Rect::from_center_size(c, Vec2::splat(7.0)), 1, MARK); } }
+    }
+    // The sides of the selected view that the pointer is on.
+    let sides = |m: Pos2| sel.and_then(|(_, r)| { let q = map(*r); let s = [(m.x - q.right()).abs() < 6.0, (m.y - q.bottom()).abs() < 6.0]; (q.expand(6.0).contains(m) && (s[0] || s[1])).then_some(s) });
+    let click = |act: Option<Act>| act.or_else(|| if resp.clicked() { resp.interact_pointer_pos().and_then(hit).map(|(v, _)| Act::Pick(v.at)) } else { None });
+    let Some(grab) = grab else {
+        hover(&resp, &p, hit, map);
+        return click(None);
+    };
+    if resp.drag_started() && let Some(m) = ui.input(|i| i.pointer.press_origin()) {
+        *grab = sides(m).zip(sel).map(|(s, (v, _))| Grab { at: v.at, from: back(m), size: Some(s) }).or_else(|| {
+            let (h, _) = hit(m)?;
+            // A selected container moves as a whole, also when it is held by something inside it.
+            let v = sel.map(|s| s.0).filter(|s| s.at <= h.at && h.at < s.end && s.at != v.at).unwrap_or(h);
+            (v.at != boxes[0].0.at).then_some(Grab { at: v.at, from: back(m), size: None })
+        });
+    }
+    let new = resp.dnd_hover_payload::<usize>();
+    let let_go = resp.dnd_release_payload::<usize>();
+    let over = ui.input(|i| i.pointer.latest_pos());
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) { *grab = None }
+    let held = grab.and_then(|g| Some((g, *boxes.iter().find(|b| b.0.at == g.at)?)));
+    if grab.is_none() && new.is_none() && let_go.is_none() {
+        if let Some(s) = resp.hover_pos().and_then(sides) { ui.ctx().set_cursor_icon(match s { [true, true] => egui::CursorIcon::ResizeNwSe, [true, _] => egui::CursorIcon::ResizeHorizontal, _ => egui::CursorIcon::ResizeVertical }) } else { hover(&resp, &p, hit, map) }
+        return click(None);
+    }
+    let m = back(over?);
+    if let Some((Grab { from, size: Some(s), .. }, (v, r))) = held {
+        let z = (r.size() + (m - from) * vec2(s[0] as u8 as f32, s[1] as u8 as f32)).max(Vec2::splat(4.0));
+        p.rect_stroke(map(Rect::from_min_size(r.min, z)), 0, Stroke::new(1.5, MARK), StrokeKind::Outside);
+        p.text(map(Rect::from_min_size(r.min, z)).right_bottom() + vec2(6.0, 6.0), Align2::LEFT_TOP, format!("{:.0} × {:.0} dp", z.x, z.y), FontId::proportional(11.0), MARK);
+        if !resp.drag_stopped() { return None }
+        *grab = None;
+        return Some(Act::Edit(Edit::Size { at: v.at, w: s[0].then_some(z.x), h: s[1].then_some(z.y) }));
+    }
+    let moving = held.map(|h| h.1);
+    let ghost = match held { Some((g, (_, r))) => r.translate(m - g.from), None => Rect::from_center_size(m, vec2(96.0, 40.0)) };
+    p.rect(map(ghost), 0, MARK.gamma_multiply(0.15), Stroke::new(1.5, MARK), StrokeKind::Inside);
+    let target = cx.target(&boxes, m, moving.map(|x| x.0));
+    if let Some((_, r, _, line)) = &target {
+        p.rect_stroke(map(*r), 0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+        if let Some(l) = line { p.line_segment(l.map(|q| map(Rect::from_min_size(q, Vec2::ZERO)).min), Stroke::new(3.0, ACCENT)); }
+    }
+    if !(resp.drag_stopped() && held.is_some() || let_go.is_some()) { return None }
+    *grab = None;
+    let (to, inner, before, _) = target?;
+    let what = match (moving, let_go) { (Some((v, _)), _) => What::View(v.at), (_, Some(i)) => What::New(*i), _ => return None };
+    let mut spot = Spot { at: (ghost.min - inner.min).into(), size: ghost.size().into(), ..Spot::default() };
+    if let Some((v, r)) = moving {
+        spot.moved = (ghost.min - r.min).into();
+        spot.margin = cx.sides(v, "layout_margin");
+        let got: HashMap<&str, Rect> = to.kids.iter().filter(|k| !k.id().is_empty()).filter_map(|k| Some((k.id(), boxes.iter().find(|b| b.0.at == k.at)?.1))).collect();
+        let e: [Option<f32>; 4] = std::array::from_fn(|i| cx.edge(v, i, inner, &got));
+        for a in 0..2 { spot.span[a] = e[a].zip(e[a + 2]).map(|(l, h)| (l + spot.margin[a] - inner.min[a], h - spot.margin[a + 2] - inner.min[a])) }
+    }
+    Some(Act::Edit(Edit::Drop { what, parent: to.at, before, spot }))
+}
+fn hover<'b>(resp: &egui::Response, p: &egui::Painter, hit: impl Fn(Pos2) -> Option<&'b (&'b View, Rect)>, map: impl Fn(Rect) -> Rect) {
     if let Some((v, r)) = resp.hover_pos().and_then(hit) {
-        p.rect_stroke(map(*r), 0, Stroke::new(1.0, Color32::from_rgb(0xc4, 0x53, 0x2d)), StrokeKind::Outside);
+        p.rect_stroke(map(*r), 0, Stroke::new(1.0, MARK), StrokeKind::Outside);
         resp.clone().on_hover_text(format!("{} {}  {:.0} × {:.0} dp", v.tag, v.id(), r.width(), r.height()));
     }
-    if resp.clicked() { resp.interact_pointer_pos().and_then(hit).map(|(v, _)| v.line) } else { None }
 }
 
 #[cfg(test)]

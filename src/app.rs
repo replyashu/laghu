@@ -8,6 +8,7 @@ use crate::sdk::{self, Device, Package, Tools};
 use crate::templates::Template;
 use crate::lsp::{self, Ask, J, Out};
 use crate::inspect::{self, At};
+use crate::design::{self, Edit};
 use crate::{apk, layout, logcat, preview, profile, sign};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -143,11 +144,14 @@ pub struct Inspector {
     pub dbs: Option<Vec<String>>, pub db: Option<inspect::Db>, pub table: String, pub page: usize, pub rows: inspect::Rows, pub sql: String,
 }
 pub const PAGE: usize = 200;
+/// The visual layout editor: what is being dragged, and an attribute that is being typed.
+#[derive(Default)]
+pub struct Designer { pub on: bool, grab: Option<layout::Grab>, draft: Option<(PathBuf, usize, String, String)> }
 /// The Compose preview beside a Kotlin file.
 #[derive(Default)]
 pub struct Shown { turn: u64, pub busy: bool, pub method: String, pub picture: Option<egui::TextureHandle>, pub error: String, pub on: String, key: (PathBuf, usize, u64), found: Vec<preview::Preview> }
 pub struct App {
-    pub shown: Shown,
+    pub shown: Shown, pub designer: Designer,
     pub insp: Inspector,
     pub prof: Profiler,
     #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
@@ -182,7 +186,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { shown: Shown::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -853,17 +857,9 @@ impl App {
         let empty = Index::default();
         let ix = self.project.as_ref().map_or(&empty, |p| &p.index);
         if is_layout {
-            egui::Panel::right("preview").resizable(true).default_size(320.0).show(ui, |ui| {
-                const SIZES: [(&str, f32, f32); 4] = [("Phone", 411.0, 891.0), ("Small phone", 360.0, 640.0), ("Phone, landscape", 891.0, 411.0), ("Tablet", 1280.0, 800.0)];
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("screen").selected_text(SIZES[self.preview_size].0).show_ui(ui, |ui| for (i, s) in SIZES.iter().enumerate() { ui.selectable_value(&mut self.preview_size, i, s.0); });
-                    ui.weak("Approximate");
-                });
-                match layout::parse(&b.text) {
-                    Ok(v) => { let s = SIZES[self.preview_size]; let line = b.line_col().0; if let Some(l) = layout::show(ui, &v, &ix.resources, egui::vec2(s.1, s.2), line) { b.goto = Some((l, 1)) } }
-                    Err(e) => { ui.colored_label(ui.visuals().warn_fg_color, format!("Preview is waiting for valid XML: {e}")); }
-                }
-            });
+            let wide = if self.designer.on { 690.0 } else { 320.0 };
+            let id = if self.designer.on { "design" } else { "preview" };
+            if let Some(e) = egui::Panel::right(id).resizable(true).default_size(wide).show(ui, |ui| layout_panel(ui, &mut self.designer, b, &ix.resources, &mut self.preview_size)).inner { self.note = Some((e, true, Instant::now())) }
         }
         let server = lang_key(b.lang).and_then(|l| self.lsp.get_mut(l));
         // While a server is reading the file, its errors replace those of the last build.
@@ -974,6 +970,147 @@ impl App {
         let s = p.index.symbols.iter().find(|s| s.name == m && (s.container.ends_with(c) || s.file.file_stem().is_some_and(|f| f == c || c.strip_suffix("Kt").is_some_and(|c| f == c))));
         match s.map(|s| (s.file.clone(), s.line)) { Some((f, l)) => self.open_file(&f, Some((l, 1))), None => self.notify(format!("{name} is not in this project's source."), false) }
     }
+}
+
+// ---- Layout editor ----
+/// The layout beside its XML, with a palette and the attributes of the selected view when editing is on. Returns an error to show.
+fn layout_panel(ui: &mut egui::Ui, d: &mut Designer, b: &mut Buffer, res: &std::collections::HashMap<String, String>, size: &mut usize) -> Option<String> {
+    const SIZES: [(&str, f32, f32); 4] = [("Phone", 411.0, 891.0), ("Small phone", 360.0, 640.0), ("Phone, landscape", 891.0, 411.0), ("Tablet", 1280.0, 800.0)];
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("screen").selected_text(SIZES[*size].0).show_ui(ui, |ui| for (i, s) in SIZES.iter().enumerate() { ui.selectable_value(size, i, s.0); });
+        ui.toggle_value(&mut d.on, "Edit layout").on_hover_text("Drag views in, move and resize them, and change their attributes");
+        ui.weak("Approximate");
+    });
+    let v = match layout::parse(&b.text) {
+        Ok(v) => v,
+        Err(e) => { (d.grab, d.draft) = (None, None); ui.colored_label(ui.visuals().warn_fg_color, format!("Preview is waiting for valid XML: {e}")); return None }
+    };
+    let sel = layout::around(&v, b.cursor_byte());
+    let mut edits: Vec<Edit> = vec![];
+    let mut pick = None;
+    if d.on {
+        egui::Panel::left("palette").resizable(false).exact_size(112.0).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut group = "";
+            for (i, n) in design::PALETTE.iter().enumerate() {
+                if n.group != group { group = n.group; ui.add_space(4.0); ui.weak(group); }
+                let r = ui.add(egui::Button::new(n.label).sense(egui::Sense::click_and_drag()).min_size(egui::vec2(96.0, 0.0)));
+                r.dnd_set_drag_payload(i);
+                // A click puts the view at the end of the selected container.
+                if r.clicked() {
+                    let mut at = sel.unwrap_or(&v);
+                    while !design::place(&at.tag).is_some_and(|p| p != design::Place::One || at.kids.is_empty()) { match layout::parent(&v, at.at) { Some(p) => at = p, None => break } }
+                    edits.push(Edit::Drop { what: design::What::New(i), parent: at.at, before: None, spot: Default::default() });
+                }
+                r.on_hover_text(if n.needs.is_empty() { format!("{}. Drag it onto the layout.", n.tag) } else { format!("{}. Your app needs the {} library.", n.tag, n.needs) });
+            }
+        }));
+        if let Some(sel) = sel { egui::Panel::right("attributes").resizable(true).default_size(276.0).min_size(180.0).show(ui, |ui| egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| attributes(ui, d, b, &v, sel, res, &mut edits, &mut pick))); }
+    }
+    let s = SIZES[*size];
+    match layout::show(ui, &v, res, egui::vec2(s.1, s.2), sel.map(|s| s.at), d.on.then_some(&mut d.grab)) { Some(layout::Act::Pick(at)) => pick = Some(at), Some(layout::Act::Edit(e)) => edits.push(e), None => {} }
+    // An attribute that was still being typed when something else was clicked counts too, and comes first.
+    if (!edits.is_empty() || pick.is_some()) && let Some((path, at, name, value)) = d.draft.take() && path == b.path && !edits.iter().any(|e| matches!(e, Edit::Set { name: n, .. } if *n == name)) {
+        if design::attrs(&b.text, at).iter().find(|a| a.name == name).map_or("", |a| &a.value) != value { edits.insert(0, Edit::Set { at, name, value }) }
+    }
+    let mut error = None;
+    while !edits.is_empty() {
+        let e = edits.remove(0);
+        match design::apply(&b.text, &e) {
+            Ok((t, at)) => {
+                let (old, new) = (design::starts(&b.text), design::starts(&t));
+                let f = |a: usize| old.iter().position(|o| *o == a).and_then(|i| new.get(i)).copied().unwrap_or(a);
+                for e in &mut edits { e.follow(f) }
+                pick = pick.map(f);
+                if t != b.text { b.rewrite(ui.ctx(), t, at) }
+            }
+            Err(e) => error = Some(e),
+        }
+    }
+    if let Some(p) = pick { b.show_at(ui.ctx(), p) }
+    error
+}
+#[allow(clippy::too_many_arguments)]
+fn attributes(ui: &mut egui::Ui, d: &mut Designer, b: &Buffer, root: &layout::View, v: &layout::View, res: &std::collections::HashMap<String, String>, edits: &mut Vec<Edit>, pick: &mut Option<usize>) {
+    use design::Place;
+    let n = design::names(&b.text);
+    let have = design::attrs(&b.text, v.at);
+    let up = layout::parent(root, v.at);
+    let how = up.and_then(|p| design::place(&p.tag));
+    ui.horizontal(|ui| {
+        ui.strong(&v.tag);
+        if let Some(p) = up {
+            if ui.small_button("Select parent").clicked() { *pick = Some(p.at) }
+            if ui.small_button("Delete view").clicked() { edits.push(Edit::Delete { at: v.at }) }
+        }
+    });
+    let t = v.tag.as_str();
+    let image = t.contains("Image") || t == "FloatingActionButton";
+    let texts = !image && design::place(t).is_none() && ["Text", "Button", "Check", "Switch", "Chip"].iter().any(|x| t.contains(x));
+    let mut rows = vec!["id", "layout_width", "layout_height"];
+    if texts { rows.extend(["text"]); if t.contains("Edit") { rows.extend(["hint", "inputType"]) } rows.extend(["textSize", "textColor", "textStyle"]) }
+    if image { rows.extend(["src", "contentDescription", "scaleType"]) }
+    if design::place(t) == Some(Place::Line) { rows.push("orientation") }
+    if texts || design::place(t) == Some(Place::Line) { rows.push("gravity") }
+    if how == Some(Place::Line) { rows.push("layout_weight") }
+    if matches!(how, Some(Place::Line | Place::Stack)) { rows.push("layout_gravity") }
+    rows.extend(["layout_margin", "padding", "background", "visibility"]);
+    let mut rows: Vec<String> = rows.into_iter().map(|r| n.of(r)).collect();
+    // Everything else that is set, apart from the ties shown below.
+    let ties = if how == Some(Place::Constraint) { layout::EDGES.as_slice() } else { &[] };
+    let tie = |name: &str| ties.iter().any(|e| e.iter().any(|(k, _)| name.rsplit(':').next() == Some(k)));
+    rows.extend(have.iter().filter(|a| !rows.contains(&a.name) && !tie(&a.name)).map(|a| a.name.clone()).collect::<Vec<_>>());
+    egui::Grid::new(("attributes", v.at)).num_columns(3).show(ui, |ui| {
+        for name in rows {
+            let old = have.iter().find(|a| a.name == name).map_or(String::new(), |a| a.value.clone());
+            let short = name.rsplit(':').next().unwrap_or(&name).to_string();
+            ui.label(if name.starts_with(&format!("{}:", n.android)) { short.trim_start_matches("layout_") } else { &name }).on_hover_text(&name);
+            let mine = |d: &Designer| d.draft.as_ref().is_some_and(|x| x.1 == v.at && x.2 == name && x.0 == b.path);
+            let mut now = if mine(d) { d.draft.as_ref().unwrap().3.clone() } else { old.clone() };
+            let r = ui.add_sized([150.0, 20.0], egui::TextEdit::singleline(&mut now).id_salt((&name, v.at)));
+            if r.changed() { d.draft = Some((b.path.clone(), v.at, name.clone(), now.clone())) }
+            if r.lost_focus() && mine(d) {
+                d.draft = None;
+                if now != old && !ui.input(|i| i.key_pressed(Key::Escape)) { edits.push(Edit::Set { at: v.at, name: name.clone(), value: now }) }
+            }
+            let c = choices(&short, how, res);
+            if !c.is_empty() { ui.menu_button("▾", |ui| egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| for x in c { if ui.button(&x).clicked() { d.draft = None; edits.push(Edit::Set { at: v.at, name: name.clone(), value: x }); ui.close() } })); }
+            ui.end_row();
+        }
+        let ids: Vec<&str> = up.map_or(vec![], |p| p.kids.iter().filter(|k| k.at != v.at).filter_map(|k| k.attrs.get("id")?.rsplit('/').next()).collect());
+        for (side, edge) in ties.iter().enumerate() {
+            const SIDES: [&str; 4] = ["Start", "Top", "End", "Bottom"];
+            let say = |k: &str, to: &str| format!("{} of {}", if k.contains("Baseline") { "Baseline" } else { SIDES.iter().find(|s| k.ends_with(&format!("_to{s}Of"))).copied().unwrap_or(if k.ends_with("LeftOf") { "Left" } else { "Right" }) }, to.rsplit('/').next().unwrap_or(to));
+            let cur = have.iter().find_map(|a| { let k = a.name.rsplit(':').next()?; edge.iter().find(|e| e.0 == k).map(|e| say(e.0, &a.value)) });
+            ui.label(format!("{} tied to", SIDES[side]));
+            ui.menu_button(cur.as_deref().unwrap_or("nothing"), |ui| {
+                if ui.button("nothing").clicked() { edits.push(Edit::Tie { at: v.at, side, to: None }); ui.close() }
+                // The first two entries are the start and end, or top and bottom, of the target.
+                for (i, to) in std::iter::once("parent".to_string()).chain(ids.iter().map(|i| format!("@id/{i}"))).enumerate() { for (k, _) in &edge[..2] {
+                    // Inside its parent a view can only lean on the same side.
+                    if i == 0 && k.trim_start_matches("layout_constraint") != format!("{0}_to{0}Of", SIDES[side]) { continue }
+                    if ui.button(say(k, &to)).clicked() { edits.push(Edit::Tie { at: v.at, side, to: Some((k, to.clone())) }); ui.close() }
+                } }
+            });
+            ui.end_row();
+        }
+    });
+}
+/// Values worth offering for an attribute.
+fn choices(name: &str, how: Option<design::Place>, res: &std::collections::HashMap<String, String>) -> Vec<String> {
+    let fixed: &[&str] = match name {
+        "layout_width" | "layout_height" => if matches!(how, Some(design::Place::Line | design::Place::Constraint)) { &["match_parent", "wrap_content", "0dp"] } else { &["match_parent", "wrap_content"] },
+        "orientation" => &["vertical", "horizontal"],
+        "visibility" => &["visible", "invisible", "gone"],
+        "gravity" | "layout_gravity" => &["start", "end", "top", "bottom", "center", "center_horizontal", "center_vertical"],
+        "textStyle" => &["normal", "bold", "italic"],
+        "inputType" => &["text", "textMultiLine", "textEmailAddress", "textPassword", "number", "phone"],
+        "scaleType" => &["fitCenter", "centerCrop", "centerInside", "fitXY", "center"],
+        _ => &[],
+    };
+    let kind = match name { "text" | "hint" | "contentDescription" | "title" => "@string/", "textColor" | "background" => "@color/", "textSize" | "layout_margin" | "padding" => "@dimen/", _ => return fixed.iter().map(|s| s.to_string()).collect() };
+    let mut v: Vec<String> = res.keys().filter(|k| k.starts_with(kind)).take(500).cloned().collect();
+    v.sort();
+    v
 }
 
 // ---- Compose preview ----
@@ -1382,7 +1519,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Win { app: App, ctx: egui::Context, t: f64, text: String, spots: Vec<(String, egui::Pos2)> }
+    struct Win { grips: Vec<egui::Pos2>, app: App, ctx: egui::Context, t: f64, text: String, spots: Vec<(String, egui::Pos2)> }
     impl Win {
         fn frame(&mut self, events: Vec<egui::Event>) {
             self.t += 0.05;
@@ -1392,10 +1529,13 @@ mod tests {
             fn walk(s: &egui::Shape, t: &mut Vec<(String, egui::Pos2)>) { match s { egui::Shape::Text(x) => t.push((x.galley.text().into(), x.visual_bounding_rect().center())), egui::Shape::Vec(v) => for s in v { walk(s, t) }, _ => {} } }
             self.spots.clear();
             for s in &out.shapes { walk(&s.shape, &mut self.spots) }
+            self.grips = out.shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = &s.shape && r.rect.size() == egui::vec2(7.0, 7.0) { Some(r.rect.center()) } else { None }).collect();
             self.text = self.spots.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join("\n");
             out.textures_delta.clear();
         }
         fn find(&self, t: &str) -> (f32, f32) { let p = self.spots.iter().rfind(|s| s.0 == t).unwrap_or_else(|| panic!("no {t} in\n{}", self.text)).1; (p.x, p.y) }
+        /// The corner handle of the selected view in the layout editor.
+        fn grip(&self) -> egui::Pos2 { *self.grips.last().unwrap() }
         fn click(&mut self, x: f32, y: f32) {
             let pos = egui::pos2(x, y);
             let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: M::NONE };
@@ -1412,7 +1552,7 @@ mod tests {
     fn open(root: &Path) -> Win {
         let ctx = egui::Context::default();
         let app = App::new(&ctx, Some(root.into()));
-        Win { app, ctx, t: 0.0, text: String::new(), spots: vec![] }
+        Win { grips: vec![], app, ctx, t: 0.0, text: String::new(), spots: vec![] }
     }
     /// Signs through the dialogs. Run with FS_SRC set.
     #[test] #[ignore] fn signing_through_the_window() {
@@ -1900,5 +2040,118 @@ mod tests {
             if fails { assert!(w.app.shown.error.contains("no data (Cards.kt:25)")) } else { assert_eq!(w.app.shown.error, ""); assert!(w.app.shown.picture.is_some()) }
         }
         assert_eq!(before, crate::proc::Cmd::new("/usr/bin/find", &[&root.display().to_string(), "-name", "*.kt*"]).output().unwrap());
+    }
+
+    /// Edits a layout with the mouse, in a project of its own.
+    #[test] fn editing_a_layout_through_the_window() {
+        let root = std::env::temp_dir().join(format!("fs-design-{}", std::process::id()));
+        let dir = root.join("app/src/main/res/layout");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")").unwrap();
+        std::fs::write(root.join("app/build.gradle.kts"), "plugins { id(\"com.android.application\") }").unwrap();
+        let file = dir.join("a.xml");
+        let first = "<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    android:layout_width=\"match_parent\"\n    android:layout_height=\"match_parent\"\n    android:orientation=\"vertical\">\n\n    <TextView\n        android:id=\"@+id/one\"\n        android:layout_width=\"wrap_content\"\n        android:layout_height=\"wrap_content\"\n        android:text=\"Hello there\" />\n\n    <TextView\n        android:layout_width=\"wrap_content\"\n        android:layout_height=\"wrap_content\"\n        android:text=\"Second one\" />\n</LinearLayout>\n";
+        std::fs::write(&file, first).unwrap();
+        let mut w = open(&root);
+        w.app.open_file(&file, Some((1, 1)));
+        for _ in 0..4 { w.frame(vec![]) }
+        let at = |w: &Win, t: &str| w.spots.iter().find(|s| s.0 == t).unwrap_or_else(|| panic!("no {t} in\n{}", w.text)).1;
+        let drag = |w: &mut Win, from: egui::Pos2, to: egui::Pos2| {
+            let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: M::NONE };
+            w.frame(vec![egui::Event::PointerMoved(from)]);
+            w.frame(vec![b(from, true)]);
+            for i in 1..=6 { w.frame(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]) }
+            w.frame(vec![b(to, false)]);
+            for _ in 0..3 { w.frame(vec![]) }
+        };
+        let text = |w: &Win| w.app.buffers[w.app.active].text.clone();
+        // Without editing switched on a drag changes nothing.
+        let (a, b) = (at(&w, "Hello there"), at(&w, "Second one"));
+        drag(&mut w, a, b + egui::vec2(0.0, 60.0));
+        assert_eq!(text(&w), first);
+        let (x, y) = w.find("Edit layout"); w.click(x, y);
+        for _ in 0..3 { w.frame(vec![]) }
+        // Move the first view below the second.
+        let (a, b) = (at(&w, "Hello there"), at(&w, "Second one"));
+        drag(&mut w, a, b + egui::vec2(0.0, 60.0));
+        let moved = text(&w);
+        assert!(moved.find("Second one") < moved.find("Hello there"), "{moved}");
+        // One undo brings it back.
+        let undo = |w: &mut Win| { w.key(Key::Z, M { command: true, mac_cmd: true, ..M::NONE }); for _ in 0..3 { w.frame(vec![]) } };
+        undo(&mut w);
+        assert_eq!(text(&w), first);
+        // Out of the palette, between the two.
+        let (a, b) = (at(&w, "Button"), at(&w, "Second one"));
+        drag(&mut w, a, b - egui::vec2(0.0, 3.0));
+        let t = text(&w);
+        assert!(t.find("Hello there") < t.find("<Button") && t.find("<Button") < t.find("Second one"), "{t}");
+        // The new view is selected, so its attributes are shown, and typing one changes it.
+        assert!(w.text.contains("Select parent") && w.text.contains("@+id/button"), "{}", w.text);
+        let p = w.spots.iter().rfind(|s| s.0 == "@+id/button").unwrap().1;
+        w.click(p.x, p.y);
+        w.key(Key::A, M { command: true, mac_cmd: true, ..M::NONE });
+        w.frame(vec![egui::Event::Text("save".into())]);
+        w.key(Key::Enter, M::NONE);
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(text(&w).contains("android:id=\"@+id/save\""), "{}", text(&w));
+        assert!(text(&w).contains("Hello there\" />\n\n    <Button\n"), "Enter stays out of the code: {}", text(&w));
+        // Tab goes on to the next field.
+        let p = w.spots.iter().rfind(|s| s.0 == "@+id/save").unwrap().1;
+        w.click(p.x, p.y);
+        w.key(Key::Tab, M::NONE);
+        for _ in 0..3 { w.frame(vec![]) }
+        let id = w.app.buffers[w.app.active].id();
+        assert!(w.ctx.memory(|m| m.focused()).is_some_and(|f| f != id));
+        // Typed, and then another view is clicked: the value is kept and the click still counts.
+        let p = w.spots.iter().rfind(|s| s.0 == "@+id/save").unwrap().1;
+        w.click(p.x, p.y);
+        w.key(Key::A, M { command: true, mac_cmd: true, ..M::NONE });
+        w.frame(vec![egui::Event::Text("send_now".into())]);
+        let p = at(&w, "Second one"); w.click(p.x, p.y);
+        for _ in 0..3 { w.frame(vec![]) }
+        let t = text(&w);
+        assert!(t.contains("android:id=\"@+id/send_now\""), "{t}");
+        assert_eq!(layout::around(&layout::parse(&t).unwrap(), w.app.buffers[w.app.active].cursor_byte()).unwrap().attrs["text"], "Second one");
+        let (x, y) = w.find("Delete view"); w.click(x, y);
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(!text(&w).contains("Second one"));
+        undo(&mut w);
+        assert_eq!(text(&w), t);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first, "nothing is saved by itself");
+        // Inside a constraint layout a view stays where it is put, and the handles size it.
+        let c = "<androidx.constraintlayout.widget.ConstraintLayout xmlns:android=\"http://schemas.android.com/apk/res/android\" android:layout_width=\"match_parent\" android:layout_height=\"match_parent\">\n    <TextView android:layout_width=\"100dp\" android:layout_height=\"40dp\" android:text=\"Here\" />\n</androidx.constraintlayout.widget.ConstraintLayout>\n";
+        let ctx = w.ctx.clone();
+        let i = w.app.active;
+        w.app.buffers[i].rewrite(&ctx, c.into(), c.find("<TextView").unwrap());
+        for _ in 0..3 { w.frame(vec![]) }
+        // The view is drawn after its attributes.
+        let corner = |w: &Win| w.spots.iter().rfind(|s| s.0 == "Here").unwrap().1;
+        let a = corner(&w);
+        drag(&mut w, a, a + egui::vec2(50.0, 80.0));
+        let t = text(&w);
+        let v = layout::parse(&t).unwrap();
+        let dp = |v: &layout::View, k: &str| layout::dimen(v.attrs.get(k).unwrap_or_else(|| panic!("{k} in {t}"))).unwrap();
+        let (x, y) = (dp(&v.kids[0], "layout_marginStart"), dp(&v.kids[0], "layout_marginTop"));
+        assert!((y / x - 1.6).abs() < 0.15, "{t}");
+        assert_eq!(v.kids[0].attrs["layout_constraintTop_toTopOf"], "parent");
+        let scale = 50.0 / x;
+        assert!(((corner(&w) - a) - egui::vec2(50.0, 80.0)).length() < 4.0, "the picture follows");
+        // Again, by its margins this time.
+        let b = corner(&w);
+        drag(&mut w, b, b - egui::vec2(20.0, 0.0));
+        assert!((dp(&layout::parse(&text(&w)).unwrap().kids[0], "layout_marginStart") * scale - 30.0).abs() < 3.0, "{}", text(&w));
+        assert_eq!(dp(&layout::parse(&text(&w)).unwrap().kids[0], "layout_marginTop"), y);
+        let grip = w.grip();
+        drag(&mut w, grip, grip + egui::vec2(100.0 * scale, 20.0 * scale));
+        let v = layout::parse(&text(&w)).unwrap();
+        assert!((dp(&v.kids[0], "layout_width") - 200.0).abs() <= 4.0 && (dp(&v.kids[0], "layout_height") - 60.0).abs() <= 4.0, "{}", text(&w));
+        if let Ok(out) = std::env::var("FS_OUT") {
+            // Every view of the palette that needs no library, for a build with the real tools.
+            let mut t = first.to_string();
+            for (i, n) in design::PALETTE.iter().enumerate() { if n.needs.is_empty() { t = design::apply(&t, &Edit::Drop { what: design::What::New(i), parent: 0, before: None, spot: Default::default() }).unwrap().0 } }
+            std::fs::write(out, t).unwrap();
+        }
+        w.app.buffers.clear();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
