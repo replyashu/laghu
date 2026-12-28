@@ -95,6 +95,7 @@ impl App {
             resp.context_menu(|ui| {
                 let into = if is_dir { end.clone() } else { p.parent().unwrap().to_path_buf() };
                 if ui.button("New file…").clicked() { self.dialog = Some(Dialog::NewFile { dir: into.clone(), name: String::new(), folder: false, error: String::new() }) }
+                if into.components().any(|c| matches!(c.as_os_str().to_str(), Some("java" | "kotlin"))) && ui.button("New activity…").clicked() { self.activity_dialog(Some(into.clone())) }
                 if ui.button("New folder…").clicked() { self.dialog = Some(Dialog::NewFile { dir: into, name: String::new(), folder: true, error: String::new() }) }
                 if !root_row && p.is_file() && ui.button("Git history").clicked() { self.show_history(Some(p.clone())) }
                 if ui.button("Copy path").clicked() { self.ctx.copy_text(p.display().to_string()) }
@@ -1258,6 +1259,110 @@ impl App {
                                 }
                             }
                         }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::Libraries { file, conf, add, error } => {
+                    use crate::deps;
+                    let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+                    let toml = deps::catalog_file(&root);
+                    let text = self.text_of(file).unwrap_or_default();
+                    let cat = self.text_of(&toml).ok();
+                    let list = deps::read(file, &text, &root, cat.as_deref().unwrap_or(""));
+                    ui.heading("Libraries");
+                    ui.weak(file.strip_prefix(&root).unwrap_or(file).display().to_string());
+                    egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(200.0).show(ui, |ui| egui::Grid::new("libraries").num_columns(4).striped(true).show(ui, |ui| for d in &list {
+                        ui.label(&d.id);
+                        ui.weak(&d.conf);
+                        ui.label(d.version.as_ref().map_or("set elsewhere", |v| &v.0));
+                        match (self.res.latest.get(&d.id).cloned(), &d.version) {
+                            (Some(None), _) => { ui.spinner(); }
+                            (Some(Some(Err(e))), _) => { ui.weak("unknown").on_hover_text(e); }
+                            (Some(Some(Ok(new))), Some((now, f, at))) if deps::compare(&new, now).is_gt() => {
+                                if ui.button(format!("Update to {new}")).clicked() {
+                                    // The text can have changed since the list was read, so the old version has to be there still.
+                                    match self.text_of(f) {
+                                        Ok(mut t) if t.get(at.clone()) == Some(now) => { t.replace_range(at.clone(), &new); if let Err(e) = self.put_text(f, t) { *error = e } }
+                                        _ => *error = "The file changed in the meantime. Try again.".into(),
+                                    }
+                                }
+                            }
+                            (Some(Some(Ok(_))), Some(_)) => { ui.weak("newest"); }
+                            _ => { ui.label(""); }
+                        }
+                        ui.end_row();
+                    }));
+                    if list.is_empty() { ui.weak("No libraries were found in this file."); }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("conf").selected_text(conf.as_str()).width(170.0).show_ui(ui, |ui| for c in deps::CONFS { ui.selectable_value(conf, c.to_string(), c); });
+                        ui.add(egui::TextEdit::singleline(add).hint_text("group:name:version").desired_width(300.0));
+                        let id: Vec<&str> = add.trim().split(':').collect();
+                        if id.len() == 2 && !id[1].is_empty() {
+                            let id = add.trim().to_string();
+                            match self.res.latest.get(&id).cloned() {
+                                Some(None) => { ui.spinner(); }
+                                Some(Some(Ok(v))) => *add = format!("{id}:{v}"),
+                                Some(Some(Err(e))) => { ui.colored_label(ui.visuals().error_fg_color, "not found").on_hover_text(e); }
+                                None => if ui.button("Newest version").clicked() { self.look_up(vec![(id, None)]) }
+                            }
+                        }
+                        if ui.button("Add").clicked() {
+                            let kts = file.extension().is_some_and(|e| e == "kts");
+                            let done = deps::add(&text, cat.as_deref(), conf, add, kts).and_then(|(g, t)| { if let Some(t) = t { self.put_text(&toml, t)? } self.put_text(file, g) });
+                            match done { Ok(()) => { add.clear(); error.clear() } Err(e) => *error = e }
+                        }
+                    });
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Check for updates").on_hover_text("Asks Google's and Maven Central's public lists about these libraries").clicked() { let v = list.iter().filter_map(|d| Some((d.id.clone(), Some(d.version.as_ref()?.0.clone())))).collect(); self.look_up(v) }
+                        if ui.button("Open file").clicked() { self.open_file(file, None); keep = false }
+                        if ui.button("Close").clicked() { keep = false }
+                    });
+                }
+                Dialog::Permissions { file, filter, error } => {
+                    use crate::deps;
+                    let text = self.text_of(file).unwrap_or_default();
+                    let have = deps::permissions(&text);
+                    ui.heading("Permissions of the app");
+                    ui.add(egui::TextEdit::singleline(filter).hint_text("Filter, or the full name of another permission").desired_width(f32::INFINITY));
+                    let q = filter.trim().to_lowercase();
+                    let mut set = None;
+                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        let known = |p: &str| deps::PERMISSIONS.iter().any(|k| p == format!("android.permission.{}", k.0));
+                        for p in have.iter().filter(|p| !known(p) && p.to_lowercase().contains(&q)) { let mut on = true; if ui.checkbox(&mut on, p).changed() { set = Some((p.clone(), false)) } }
+                        for (n, what, asks) in deps::PERMISSIONS {
+                            if !n.to_lowercase().contains(&q) && !what.to_lowercase().contains(&q) { continue }
+                            let full = format!("android.permission.{n}");
+                            let mut on = have.contains(&full);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut on, *n).changed() { set = Some((full, on)) }
+                                ui.weak(*what);
+                                if *asks { ui.label(RichText::new("ask in code").small().color(ACCENT)).on_hover_text("Being in the manifest is not enough. The app also has to ask the person while it runs."); }
+                            });
+                        }
+                        let own = filter.trim();
+                        if own.contains('.') && own.chars().all(|c| c.is_ascii_alphanumeric() || "._".contains(c)) && !have.iter().any(|h| h == own) && ui.button(format!("Add {own}")).clicked() { set = Some((own.into(), true)) }
+                    });
+                    if let Some((n, on)) = set { match deps::set_permission(&text, &n, on).and_then(|t| self.put_text(file, t)) { Ok(()) => { error.clear(); self.refresh_git() } Err(e) => *error = e } }
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Open manifest").clicked() { self.open_file(file, None); keep = false }
+                        if ui.button("Close").clicked() { keep = false }
+                    });
+                }
+                Dialog::NewActivity { dir, name, ui: kind, java, error } => {
+                    use crate::deps::Ui;
+                    ui.heading("New activity");
+                    ui.weak(dir.display().to_string());
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text("Name, such as DetailActivity").desired_width(f32::INFINITY));
+                    if name.is_empty() { r.request_focus() }
+                    ui.horizontal(|ui| { for (k, t) in [(Ui::Compose, "Compose"), (Ui::Xml, "XML layout"), (Ui::Plain, "XML layout, no libraries")] { ui.selectable_value(kind, k, t); } });
+                    if *kind == Ui::Compose { *java = false } else { ui.checkbox(java, "Java instead of Kotlin"); }
+                    ui.weak("Adds the class, its layout and its entry in the manifest.");
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() || enter { match self.new_activity(dir, name.trim(), *kind, *java) { Ok(()) => keep = false, Err(e) => *error = e } }
                         if ui.button("Cancel").clicked() { keep = false }
                     });
                 }

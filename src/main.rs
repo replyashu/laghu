@@ -4,6 +4,7 @@ mod app;
 mod classfile;
 mod complete;
 mod debug;
+mod deps;
 mod design;
 mod editor;
 mod git;

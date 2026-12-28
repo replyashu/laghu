@@ -32,6 +32,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Devices | List devices, create and start emulators, take screenshots |
 | Layouts | Live XML layout preview (approximate), click a view to jump to its code. **Edit layout** adds a palette to drag views from, moving and resizing with the mouse, and the attributes and constraints of the selected view. Edits keep the formatting of the file and can be undone |
 | Resources | All strings beside their translations, with what is missing. Pictures and colors of the app. SVG files become vector drawables |
+| Project helpers | Libraries of a module with a check for newer versions, permissions of the app, and new activities with layout and manifest entry |
 | Compose | Draws a `@Preview` on the chosen phone or emulator and shows the picture beside the code. Needs a debug build with `androidx.compose.ui:ui-tooling`, which new Compose projects have |
 | Other | SDK package manager, APK analyzer |
 | Terminal | Real shells in tabs, with colours, history, mouse selection and full-screen programs such as `vim` |
@@ -93,7 +94,7 @@ Signed files go to the module's `release` folder. Passwords are passed to Google
 
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `layout.rs` draws XML layouts and `design.rs` edits them. `git.rs` reads branches, history and conflicts, and `testing.rs` finds tests and reads their results. `res.rs` edits translations and `vector.rs` converts and draws vector pictures. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `layout.rs` draws XML layouts and `design.rs` edits them. `git.rs` reads branches, history and conflicts, and `testing.rs` finds tests and reads their results. `res.rs` edits translations and `vector.rs` converts and draws vector pictures. `deps.rs` edits dependencies and the manifest. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `templates.rs` holds the new-project files and their version numbers.
 
 Three tests need a built sample app, two of them also an emulator, and are skipped by default: `debugs_on_android`, `debugging_through_the_window` and `signing_through_the_window`. Their comments say what to set.
 

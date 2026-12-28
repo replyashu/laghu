@@ -10,7 +10,7 @@ use crate::lsp::{self, Ask, J, Out};
 use crate::inspect::{self, At};
 use crate::design::{self, Edit};
 use crate::git::{self, Commit, Git, Keep};
-use crate::{apk, layout, logcat, preview, profile, res, sign, testing, vector};
+use crate::{apk, deps, layout, logcat, preview, profile, res, sign, testing, vector};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
     Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>), Lsp(&'static str, u64, Option<J>),
-    Inspect(u64, Result<Got, String>), History(u64, Vec<Commit>), Commit(String, String), Preview(u64, Result<([usize; 2], Vec<u8>), String>),
+    Inspect(u64, Result<Got, String>), Latest(String, Result<String, String>), History(u64, Vec<Commit>), Commit(String, String), Preview(u64, Result<([usize; 2], Vec<u8>), String>),
     Cpu(u64, Result<profile::Cpu, String>), Heap(u64, Result<profile::Heap, String>),
 }
 
@@ -43,6 +43,7 @@ pub enum Kind { #[default] Strings, Pictures, Colors }
 /// The Resources panel. `draft` is a string being typed: key, language, text.
 #[derive(Default)]
 pub struct Resources {
+    pub latest: HashMap<String, Option<Result<String, String>>>,
     pub kind: Kind, pub table: res::Table, pub draft: Option<(String, usize, String)>, pub filter: String, pub missing: bool, pub key: String, pub value: String, pub lang: String,
     pub pictures: HashMap<PathBuf, Option<egui::TextureHandle>>,
 }
@@ -106,6 +107,10 @@ pub enum Dialog {
     /// One value of a table: its statement up to the value, the rest of it, and the new value.
     Cell { column: String, head: String, tail: String, value: String, null: bool },
     DeleteString(String),
+    /// The libraries of a module: its build file, what is being added, and the newest versions that were found.
+    Libraries { file: PathBuf, conf: String, add: String, error: String },
+    Permissions { file: PathBuf, filter: String, error: String },
+    NewActivity { dir: PathBuf, name: String, ui: deps::Ui, java: bool, error: String },
     /// An SVG file on its way into the project: what it holds, what is lost, name, size in dp, and its picture.
     Vector { v: vector::Vector, left: Vec<&'static str>, name: String, size: [f32; 2], picture: egui::TextureHandle, error: String },
     NewBranch { name: String, from: Option<Commit>, error: String },
@@ -601,6 +606,7 @@ impl App {
                     // The history may have grown, so read it again if it is on screen.
                     if self.pane == Some(Pane::History) { let (t, f) = (self.history.turn, self.history.file.clone()); self.task(move || Msg::History(t, git::log(&r, f.as_deref()))) }
                 },
+                Msg::Latest(id, v) => { self.res.latest.insert(id, Some(v)); }
                 Msg::History(t, c) => if t == self.history.turn { self.history.commits = c },
                 Msg::Commit(h, d) => if h == self.history.open { self.history.detail = d },
                 Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
@@ -786,7 +792,11 @@ impl App {
             }));
             ui.menu_button("Tools", |ui| {
                 if item(ui, "Devices", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Devices))) }
-                if ui.add_enabled_ui(self.project.is_some(), |ui| item(ui, "Import SVG as a drawable…", None)).inner { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() { a.import_vector(&f) })) }
+                let has = self.project.is_some();
+                if ui.add_enabled_ui(has, |ui| item(ui, "Libraries of this module…", None)).inner { act = Some(Box::new(App::libraries_dialog)) }
+                if ui.add_enabled_ui(has, |ui| item(ui, "Permissions of the app…", None)).inner { act = Some(Box::new(App::permissions_dialog)) }
+                if ui.add_enabled_ui(has, |ui| item(ui, "New activity…", None)).inner { act = Some(Box::new(|a| a.activity_dialog(None))) }
+                if ui.add_enabled_ui(has, |ui| item(ui, "Import SVG as a drawable…", None)).inner { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() { a.import_vector(&f) })) }
                 if item(ui, "SDK packages", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Sdk))) }
                 if item(ui, "Code analysis…", None) { act = Some(Box::new(|a| a.dialog = Some(Dialog::Servers))) }
                 if item(ui, "Analyze an APK…", None) { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("APK", &["apk"]).pick_file() { a.analyze(f) })) }
@@ -1051,6 +1061,15 @@ impl App {
 // ---- Resources ----
 impl App {
     pub fn res_dir(&self) -> Option<PathBuf> { Some(self.current_module()?.dir.join("src/main/res")) }
+    /// Changes a file. An open one changes in the editor, so that it can be undone there, and other unsaved edits in it stay unsaved.
+    pub fn put_text(&mut self, f: &Path, new: String) -> Result<(), String> {
+        let Some(b) = self.buffers.iter_mut().find(|b| b.path == f) else { return std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(f, new)).map_err(|e| format!("Could not save {}: {e}", f.display())) };
+        let clean = !b.dirty();
+        let at = b.cursor_byte().min(new.len());
+        let at = (0..=at).rev().find(|i| new.is_char_boundary(*i)).unwrap_or(0);
+        b.rewrite(&self.ctx, new, at);
+        if clean { b.save(false).map(|_| ()) } else { Ok(()) }
+    }
     pub fn load_strings(&mut self) {
         if let Some(d) = self.res_dir() { self.res.table = res::table(&d) }
         self.res.pictures.clear();
@@ -1061,19 +1080,8 @@ impl App {
         let Some(l) = t.langs.get(lang) else { return false };
         let had = t.rows.iter().find(|r| r.key == key).and_then(|r| r.cells.get(lang)?.as_ref()).map(|c| c.1.clone());
         let file = had.unwrap_or_else(|| t.dir.join(if l.is_empty() { "values".into() } else { format!("values-{l}") }).join("strings.xml"));
-        let open = self.buffers.iter().position(|b| b.path == file);
-        let old = match open { Some(i) => self.buffers[i].text.clone(), None => match std::fs::read_to_string(&file) { Ok(t) => t, Err(_) if !file.exists() => String::new(), Err(e) => { self.notify(format!("Could not read {}: {e}", file.display()), true); return false } } };
-        let done = res::set(&old, key, value).and_then(|new| match open {
-            Some(i) => {
-                // An open file changes in the editor, so that it can be undone there. Other unsaved edits in it stay unsaved.
-                let clean = !self.buffers[i].dirty();
-                let at = self.buffers[i].cursor_byte().min(new.len());
-                let at = (0..=at).rev().find(|i| new.is_char_boundary(*i)).unwrap_or(0);
-                self.buffers[i].rewrite(&self.ctx, new, at);
-                if clean { self.buffers[i].save(false).map(|_| ()) } else { Ok(()) }
-            }
-            None => std::fs::create_dir_all(file.parent().unwrap()).and_then(|_| std::fs::write(&file, new)).map_err(|e| format!("Could not save {}: {e}", file.display())),
-        });
+        let old = if file.exists() { match self.text_of(&file) { Ok(t) => t, Err(e) => { self.notify(e, true); return false } } } else { String::new() };
+        let done = res::set(&old, key, value).and_then(|new| self.put_text(&file, new));
         match done { Ok(()) => { self.load_strings(); self.reindex(); self.refresh_git(); true } Err(e) => { self.notify(e, true); false } }
     }
     pub fn import_vector(&mut self, from: &Path) {
@@ -1117,6 +1125,70 @@ fn png_image(f: &Path) -> Option<egui::ColorImage> {
     let step = w.max(h).div_ceil(192).max(1);
     let px = (0..h).step_by(step).flat_map(|y| (0..w).step_by(step).map(move |x| (x, y))).map(|(x, y)| { let p = &buf[y * i.line_size + x * n..][..n]; if n == 2 { egui::Color32::from_rgba_unmultiplied(p[0], p[0], p[0], p[1]) } else { egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]) } }).collect();
     Some(egui::ColorImage::new([w.div_ceil(step), h.div_ceil(step)], px))
+}
+
+// ---- Project helpers ----
+impl App {
+    fn build_file(m: &Module) -> Option<PathBuf> { ["build.gradle.kts", "build.gradle"].iter().map(|f| m.dir.join(f)).find(|f| f.is_file()) }
+    pub fn libraries_dialog(&mut self) {
+        let Some(file) = self.current_module().and_then(|m| Self::build_file(&m)) else { self.notify("This module has no build file.", true); return };
+        self.res.latest.clear();
+        self.dialog = Some(Dialog::Libraries { file, conf: "implementation".into(), add: String::new(), error: String::new() });
+    }
+    pub fn permissions_dialog(&mut self) {
+        let Some(file) = self.current_module().map(|m| m.dir.join("src/main/AndroidManifest.xml")).filter(|f| f.is_file()) else { self.notify("This module has no manifest.", true); return };
+        self.dialog = Some(Dialog::Permissions { file, filter: String::new(), error: String::new() });
+    }
+    /// Looks up the newest version of each library, a few at a time.
+    pub fn look_up(&mut self, ids: Vec<(String, Option<String>)>) {
+        for (id, _) in &ids { self.res.latest.insert(id.clone(), None); }
+        let ids = Arc::new(Mutex::new(ids));
+        for _ in 0..4 {
+            let (ids, tx, ctx) = (ids.clone(), self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || loop {
+                let Some((id, now)) = ids.lock().unwrap().pop() else { break };
+                let v = deps::latest(&id, now.as_deref());
+                let _ = tx.send(Msg::Latest(id, v));
+                ctx.request_repaint();
+            });
+        }
+    }
+    /// The package of the app's own classes, and where its sources are.
+    fn sources(&self) -> Option<(String, PathBuf)> {
+        let m = self.current_module()?;
+        let t = std::fs::read_to_string(Self::build_file(&m)?).ok()?;
+        let ns = regex::Regex::new(r#"\bnamespace\s*=?\s*["']([\w.]+)"#).unwrap().captures(&t)?[1].to_string();
+        let main = m.dir.join("src/main");
+        let root = ["kotlin", "java"].iter().map(|d| main.join(d)).find(|d| d.join(ns.replace('.', "/")).is_dir()).unwrap_or(main.join("java"));
+        Some((ns, root))
+    }
+    pub fn activity_dialog(&mut self, dir: Option<PathBuf>) {
+        let (Some((ns, root)), Some(m)) = (self.sources(), self.current_module()) else { self.notify("The build file of this module has no namespace.", true); return };
+        let t = Self::build_file(&m).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let ui = if t.contains("compose") { deps::Ui::Compose } else if t.contains("appcompat") || t.contains("material") { deps::Ui::Xml } else { deps::Ui::Plain };
+        let java = ui != deps::Ui::Compose && !self.project.as_ref().unwrap().index.files.iter().any(|f| f.starts_with(&m.dir) && f.extension().is_some_and(|e| e == "kt"));
+        self.dialog = Some(Dialog::NewActivity { dir: dir.filter(|d| d.starts_with(&root)).unwrap_or(root.join(ns.replace('.', "/"))), name: String::new(), ui, java, error: String::new() });
+    }
+    /// Writes the class, its layout and the entry in the manifest. Checks everything before it changes anything.
+    pub fn new_activity(&mut self, dir: &Path, name: &str, ui: deps::Ui, java: bool) -> Result<(), String> {
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) || !name.chars().all(|c| c.is_ascii_alphanumeric()) { return Err("The name starts with a capital letter and has only letters and digits, such as DetailActivity.".into()) }
+        let (Some((ns, root)), Some(m)) = (self.sources(), self.current_module()) else { return Err("The build file has no namespace.".into()) };
+        let pkg = dir.strip_prefix(&root).map(|p| p.to_string_lossy().replace(['/', '\\'], ".")).unwrap_or(ns.clone());
+        let s = deps::screen(name, &pkg, &ns, ui, java);
+        let code = dir.join(format!("{name}.{}", if java { "java" } else { "kt" }));
+        let layout = s.layout.map(|(f, t)| (m.dir.join("src/main/res/layout").join(f), t));
+        if ["kt", "java"].iter().any(|e| dir.join(format!("{name}.{e}")).exists()) || layout.as_ref().is_some_and(|l| l.0.exists()) { return Err("A class or layout with this name exists already.".into()) }
+        let manifest = m.dir.join("src/main/AndroidManifest.xml");
+        let full = match pkg.strip_prefix(&ns) { Some(p) if p.is_empty() || p.starts_with('.') => format!("{p}.{name}"), _ => format!("{pkg}.{name}") };
+        let entry = deps::add_activity(&self.text_of(&manifest)?, &full)?;
+        self.put_text(&code, s.code)?;
+        if let Some((f, t)) = layout { self.put_text(&f, t)? }
+        self.put_text(&manifest, entry)?;
+        self.reindex();
+        self.refresh_git();
+        self.open_file(&code, None);
+        Ok(())
+    }
 }
 
 // ---- Tests ----
@@ -1482,7 +1554,7 @@ impl App {
             Ok((p, old, new))
         }).filter(|r| r.as_ref().map_or(true, |f| f.1 != f.2)).collect()
     }
-    fn text_of(&self, p: &Path) -> Result<String, String> { match self.buffers.iter().find(|b| b.path == p) { Some(b) => Ok(b.text.clone()), None => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display())) } }
+    pub fn text_of(&self, p: &Path) -> Result<String, String> { match self.buffers.iter().find(|b| b.path == p) { Some(b) => Ok(b.text.clone()), None => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display())) } }
     /// Carries out a plan if nothing changed since. Open files are edited in the editor, others on disk.
     pub fn carry_out(&mut self, files: &[(PathBuf, String, String)]) -> Result<(), String> {
         for (p, old, _) in files { if self.text_of(p)? != *old { return Err(format!("{} changed in the meantime. Nothing was edited.", p.file_name().unwrap_or_default().to_string_lossy())) } }
@@ -2530,5 +2602,62 @@ mod tests {
         assert_eq!((w.app.buffers[w.app.active].name(), w.app.buffers[w.app.active].line_col().0), ("colors.xml".into(), 2));
         w.app.buffers.clear();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Adds a library, a permission and an activity. With FS_SRC set it does so in that project, for a real build.
+    #[test] fn project_helpers_through_the_window() {
+        let given = std::env::var("FS_HELP").ok().map(PathBuf::from);
+        let root = given.clone().unwrap_or(std::env::temp_dir().join(format!("fs-helpers-{}", std::process::id())));
+        if given.is_none() {
+            std::fs::create_dir_all(root.join("app/src/main/java/a/b")).unwrap();
+            std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")").unwrap();
+            std::fs::write(root.join("app/build.gradle.kts"), "plugins { id(\"com.android.application\") }\nandroid {\n    namespace = \"a.b\"\n}\n").unwrap();
+            std::fs::write(root.join("app/src/main/java/a/b/Main.kt"), "package a.b\nclass Main\n").unwrap();
+            std::fs::write(root.join("app/src/main/AndroidManifest.xml"), "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <application>\n    </application>\n</manifest>\n").unwrap();
+        }
+        let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
+        let mut w = open(&root);
+        w.until("index", |w| w.app.project.as_ref().unwrap().index.files.iter().any(|f| f.extension().is_some_and(|e| e == "kt")));
+        let press = |w: &mut Win, t: &str| {
+            // A dialog takes a few frames to find its size and place.
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let mut at = w.find(t);
+            for n in 0.. { w.frame(vec![]); let now = w.find(t); if now == at { break } at = now; assert!(n < 20, "{t} never comes to rest") }
+            let (x, y) = at;
+            w.click(x, y); for _ in 0..3 { w.frame(vec![]) } };
+        w.app.libraries_dialog();
+        if let Some(Dialog::Libraries { add, .. }) = &mut w.app.dialog { *add = "nonsense".into() }
+        press(&mut w, "Add");
+        assert!(w.text.contains("group:name:version, such as"), "{}", w.text);
+        if let Some(Dialog::Libraries { add, conf, .. }) = &mut w.app.dialog { *add = "junit:junit:4.13.1".into(); *conf = "testImplementation".into() }
+        press(&mut w, "Add");
+        assert!(read("app/build.gradle.kts").contains("    testImplementation(\"junit:junit:4.13.1\")\n"));
+        // A newer version is offered, and one click writes it.
+        w.app.res.latest.insert("junit:junit".into(), Some(Ok("4.13.2".into())));
+        press(&mut w, "Update to 4.13.2");
+        assert!(read("app/build.gradle.kts").contains("junit:4.13.2") && !read("app/build.gradle.kts").contains("4.13.1") && w.text.contains("newest"), "{}", w.text);
+        press(&mut w, "Close");
+        w.app.permissions_dialog();
+        press(&mut w, "INTERNET"); press(&mut w, "CAMERA"); press(&mut w, "CAMERA");
+        let m = read("app/src/main/AndroidManifest.xml");
+        assert!(m.contains("android.permission.INTERNET") && !m.contains("CAMERA"), "{m}");
+        press(&mut w, "Close");
+        w.app.activity_dialog(None);
+        if let Some(Dialog::NewActivity { name, .. }) = &mut w.app.dialog { *name = "second".into() }
+        press(&mut w, "Create");
+        assert!(w.text.contains("capital letter"));
+        if let Some(Dialog::NewActivity { name, ui, .. }) = &mut w.app.dialog { *name = "SecondActivity".into(); assert_eq!(*ui, deps::Ui::Plain) }
+        press(&mut w, "Create");
+        assert!(w.app.dialog.is_none() && w.app.buffers[w.app.active].name() == "SecondActivity.kt");
+        assert!(read("app/src/main/AndroidManifest.xml").contains("android:name=\".SecondActivity\"") && read("app/src/main/res/layout/activity_second.xml").contains("LinearLayout"));
+        assert!(w.app.new_activity(&w.app.sources().unwrap().1.join("a/b"), "SecondActivity", deps::Ui::Plain, false).is_err() || given.is_some());
+        w.app.buffers.clear();
+        if given.is_none() { std::fs::remove_dir_all(&root).unwrap() }
+    }
+    /// Asks the real lists.
+    #[test] #[ignore] fn newest_versions_from_the_net() {
+        for (id, now) in [("androidx.core:core-ktx", "1.10.0"), ("com.squareup.okhttp3:okhttp", "4.0.0"), ("com.google.guava:guava", "30.0-android")] { let v = deps::latest(id, Some(now)); println!("{id} {v:?}"); assert!(deps::compare(&v.unwrap(), now).is_gt()) }
+        assert!(deps::latest("no.such.group.ferro:thing", None).is_err());
     }
 }
