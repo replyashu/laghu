@@ -65,13 +65,30 @@ pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk
 impl Config {
     fn path() -> PathBuf {
         // Tests must not touch the person's own settings.
-        if cfg!(test) && let Some(d) = std::env::var_os("FS_HOME") { return PathBuf::from(d).join("settings.conf") }
-        if cfg!(test) { return std::env::temp_dir().join(format!("fs-settings-{}/settings.conf", std::process::id())) }
+        if cfg!(test) && let Some(d) = std::env::var_os("LAGHU_HOME") { return PathBuf::from(d).join("settings.conf") }
+        if cfg!(test) { return std::env::temp_dir().join(format!("laghu-settings-{}/settings.conf", std::process::id())) }
         let base = if cfg!(target_os = "macos") { sdk::home().join("Library/Application Support") } else { std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(sdk::home().join(".config")) };
-        base.join("ferrostudio/settings.conf")
+        base.join("laghu/settings.conf")
+    }
+    /// The settings folder from when this program was called FerroStudio.
+    pub fn old_dir() -> PathBuf {
+        let d = Self::dir();
+        if cfg!(test) { d.join("before") } else { d.with_file_name("ferrostudio") }
+    }
+    /// Takes over settings and breakpoints from the old folder on the first start, and leaves that folder as it is.
+    fn take_over(old: &Path, new: &Path) {
+        if new.join("settings.conf").exists() || !old.join("settings.conf").is_file() { return }
+        let _ = std::fs::create_dir_all(new.join("breakpoints"));
+        for f in std::fs::read_dir(old.join("breakpoints")).into_iter().flatten().flatten() {
+            let to = new.join("breakpoints").join(f.file_name());
+            if !to.exists() { let _ = std::fs::copy(f.path(), to); }
+        }
+        // Last, because this file marks the move as done.
+        let _ = std::fs::copy(old.join("settings.conf"), new.join("settings.conf"));
     }
     pub fn dir() -> PathBuf { Self::path().parent().unwrap().into() }
     fn load() -> Config {
+        Self::take_over(&Self::old_dir(), &Self::dir());
         let mut c = Config { size: 13.0, ..Default::default() };
         for l in std::fs::read_to_string(Self::path()).unwrap_or_default().lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
@@ -878,7 +895,7 @@ impl App {
         ui.add_space(ui.available_height() * 0.16);
         ui.vertical_centered(|ui| {
             ui.set_max_width(460.0);
-            ui.label(RichText::new("FerroStudio").size(30.0).strong());
+            ui.label(RichText::new("Laghu").size(30.0).strong());
             ui.weak("Open an Android project, or start a new one.");
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -1056,7 +1073,7 @@ impl App {
         let t = self.prof.turn;
         self.prof.busy = "Reading the app's memory".into();
         self.forget_dump();
-        let f = std::env::temp_dir().join(format!("ferrostudio-{}-{t}.hprof", std::process::id()));
+        let f = std::env::temp_dir().join(format!("laghu-{}-{t}.hprof", std::process::id()));
         self.prof.dump = Some(f.clone());
         self.task(move || Msg::Heap(t, profile::dump(&adb, &serial, &app, &f)));
     }
@@ -1751,7 +1768,7 @@ impl eframe::App for App {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::Quit);
         }
-        let title = self.project.as_ref().map_or("FerroStudio".into(), |p| format!("{} - FerroStudio", p.root.file_name().unwrap_or_default().to_string_lossy()));
+        let title = self.project.as_ref().map_or("Laghu".into(), |p| format!("{} - Laghu", p.root.file_name().unwrap_or_default().to_string_lossy()));
         if title != self.title { self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone())); self.title = title }
         // Where Ctrl is the shortcut key, a focused terminal needs it for itself.
         if self.dialog.is_none() && self.palette.is_none() && (cfg!(target_os = "macos") || !self.term_focus) { self.shortcuts() }
@@ -1833,12 +1850,12 @@ mod tests {
         let app = App::new(&ctx, Some(root.into()));
         Win { grips: vec![], app, ctx, t: 0.0, text: String::new(), spots: vec![] }
     }
-    /// Signs through the dialogs. Run with FS_SRC set.
+    /// Signs through the dialogs. Run with LAGHU_SRC set.
     #[test] #[ignore] fn signing_through_the_window() {
-        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let src = PathBuf::from(std::env::var("LAGHU_SRC").unwrap());
         let root = src.ancestors().find(|p| p.join("settings.gradle.kts").is_file()).unwrap().to_path_buf();
         let mut w = open(&root);
-        let store = std::env::temp_dir().join(format!("fs-win-{}.jks", std::process::id()));
+        let store = std::env::temp_dir().join(format!("laghu-win-{}.jks", std::process::id()));
         w.app.dialog = Some(Dialog::NewKey { store: store.clone(), alias: "upload".into(), name: "Ada".into(), org: String::new(), pass: "secret-pw-1".into(), again: "secret-pw-1".into(), error: String::new() });
         for _ in 0..3 { w.frame(vec![]) }
         let (x, y) = w.find("Create key"); w.click(x, y);
@@ -1859,13 +1876,13 @@ mod tests {
         assert!(!w.app.build.lines.join("\n").contains("secret-pw") && !std::fs::read_to_string(Config::path()).unwrap().contains("secret-pw"));
         std::fs::remove_file(store).unwrap();
     }
-    /// The whole window against the scratch app. Run with FS_SERIAL, FS_APP and FS_SRC set and HOME pointing at an empty folder.
+    /// The whole window against the scratch app. Run with LAGHU_SERIAL, LAGHU_APP and LAGHU_SRC set and HOME pointing at an empty folder.
     #[test] #[ignore] fn debugging_through_the_window() {
         let env = |k: &str| std::env::var(k).unwrap();
-        let src = PathBuf::from(env("FS_SRC"));
+        let src = PathBuf::from(env("LAGHU_SRC"));
         let root = src.ancestors().find(|p| p.join("settings.gradle.kts").is_file()).unwrap().to_path_buf();
         let mut w = open(&root);
-        let serial = env("FS_SERIAL");
+        let serial = env("LAGHU_SERIAL");
         w.until("index", |w| w.app.project.as_ref().is_some_and(|p| !p.index.files.is_empty()));
         w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
         w.app.serial = serial.clone();
@@ -1960,7 +1977,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test] fn code_analysis_through_the_window() {
-        let root = std::env::temp_dir().join(format!("fs-lsp-{}", std::process::id())).canonicalize().unwrap_or_else(|_| { let d = std::env::temp_dir().join(format!("fs-lsp-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); d.canonicalize().unwrap() });
+        let root = std::env::temp_dir().join(format!("laghu-lsp-{}", std::process::id())).canonicalize().unwrap_or_else(|_| { let d = std::env::temp_dir().join(format!("laghu-lsp-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); d.canonicalize().unwrap() });
         let f = root.join("A.kt");
         std::fs::write(&f, "package a\n\nfun main() {\n    val done = 1\n    val x = done\n    \n}\n").unwrap();
         let mut w = open(&root);
@@ -2025,7 +2042,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test] fn terminal_through_the_window() {
-        let root = std::env::temp_dir().join(format!("fs-term-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("laghu-term-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let mut w = open(&root);
         w.app.pane = Some(Pane::Terminal);
@@ -2057,11 +2074,11 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Profiles a running app that is busy, uses the network and leaks an activity. Run with FS_SERIAL and FS_SRC set.
+    /// Profiles a running app that is busy, uses the network and leaks an activity. Run with LAGHU_SERIAL and LAGHU_SRC set.
     #[test] #[ignore] fn profiling_through_the_window() {
-        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let src = PathBuf::from(std::env::var("LAGHU_SRC").unwrap());
         let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists() || d.join("settings.gradle").exists()).unwrap().to_path_buf();
-        let serial = std::env::var("FS_SERIAL").unwrap();
+        let serial = std::env::var("LAGHU_SERIAL").unwrap();
         let mut w = open(&root);
         w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
         w.app.serial = serial.clone();
@@ -2086,7 +2103,7 @@ mod tests {
         assert!(!w.app.prof.zoom.is_empty());
         let (x, y) = w.find("Show all"); w.click(x, y);
         assert!(w.app.prof.zoom.is_empty());
-        w.app.open_method("dev.ferrostudio.scratch.Worker.spin");
+        w.app.open_method("dev.laghu.scratch.Worker.spin");
         w.frame(vec![]);
         let b = &w.app.buffers[w.app.active];
         assert!(b.path.ends_with("LeakActivity.kt") && b.line_col().0 > 5, "{} {:?} {:?}", b.path.display(), b.line_col(), w.app.note.as_ref().map(|n| &n.0));
@@ -2099,21 +2116,21 @@ mod tests {
         eframe::App::on_exit(&mut w.app, None);
         assert!(!dump.exists());
         // Nothing stays behind on the device: no files, and the reading loop ends.
-        assert_eq!(sh("ls /data/local/tmp | grep ferrostudio"), "");
+        assert_eq!(sh("ls /data/local/tmp | grep laghu"), "");
         // It notices at the end of a reading, which can take a few seconds on a busy device.
         let end = Instant::now() + Duration::from_secs(15);
         loop {
-            let left = sh("ps -A -o ARGS | grep '[p]idof dev.ferrostudio'; echo asked");
+            let left = sh("ps -A -o ARGS | grep '[p]idof dev.laghu'; echo asked");
             if left.trim() == "asked" { break }
             assert!(Instant::now() < end, "{left}");
             std::thread::sleep(Duration::from_millis(500));
         }
     }
 
-    /// Presses both Download buttons. Run with FS_HOME set to an empty folder.
+    /// Presses both Download buttons. Run with LAGHU_HOME set to an empty folder.
     #[test] #[ignore] fn downloading_the_servers() {
-        let home = PathBuf::from(std::env::var("FS_HOME").unwrap());
-        let mut w = open(Path::new(&std::env::var("FS_ROOT").unwrap()));
+        let home = PathBuf::from(std::env::var("LAGHU_HOME").unwrap());
+        let mut w = open(Path::new(&std::env::var("LAGHU_ROOT").unwrap()));
         for (lang, mb) in [("java", 51), ("kotlin", 371)] {
             w.app.dialog = Some(Dialog::Servers);
             for _ in 0..3 { w.frame(vec![]) }
@@ -2127,11 +2144,11 @@ mod tests {
         }
     }
 
-    /// Uses every feature with the real servers on a scratch Android project. Run with FS_HOME, FS_ROOT and FS_LANG set.
+    /// Uses every feature with the real servers on a scratch Android project. Run with LAGHU_HOME, LAGHU_ROOT and LAGHU_LANG set.
     #[test] #[ignore] fn real_servers_through_the_window() {
-        let root = PathBuf::from(std::env::var("FS_ROOT").unwrap()).canonicalize().unwrap();
-        let lang: &'static str = if std::env::var("FS_LANG").unwrap() == "java" { "java" } else { "kotlin" };
-        let dir = root.join("app/src/main/java/dev/ferrostudio/scratch");
+        let root = PathBuf::from(std::env::var("LAGHU_ROOT").unwrap()).canonicalize().unwrap();
+        let lang: &'static str = if std::env::var("LAGHU_LANG").unwrap() == "java" { "java" } else { "kotlin" };
+        let dir = root.join("app/src/main/java/dev/laghu/scratch");
         let (file, other, sym, new, doc) = if lang == "java" { ("Store.java", "Basket.java", "itemCount", "amountHeld", "Counts what") } else { ("Checkout.kt", "Cart.kt", "totalPrice", "sumPrice", "Adds up") };
         let mut w = open(&root);
         let start = Instant::now();
@@ -2235,11 +2252,11 @@ mod tests {
         assert!(bad.is_empty(), "failed: {bad:?}");
     }
 
-    /// Looks into a running app and changes its data. Run with FS_SERIAL and FS_SRC set.
+    /// Looks into a running app and changes its data. Run with LAGHU_SERIAL and LAGHU_SRC set.
     #[test] #[ignore] fn inspecting_through_the_window() {
-        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let src = PathBuf::from(std::env::var("LAGHU_SRC").unwrap());
         let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists()).unwrap().to_path_buf();
-        let serial = std::env::var("FS_SERIAL").unwrap();
+        let serial = std::env::var("LAGHU_SERIAL").unwrap();
         let mut w = open(&root);
         w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
         w.app.serial = serial.clone();
@@ -2298,20 +2315,20 @@ mod tests {
         w.app.change_app(Change::Delete("files/note.txt".into()));
         w.until("deleted", |w| !w.app.insp.busy && w.app.insp.files.as_ref().is_some_and(|f| f.is_empty()));
         eframe::App::on_exit(&mut w.app, None);
-        assert_eq!(sh("ls /data/local/tmp | grep ferrostudio"), "");
+        assert_eq!(sh("ls /data/local/tmp | grep laghu"), "");
         sh(&format!("run-as {app} rm -r files databases"));
     }
 
-    /// Draws Compose previews on a device. Run with FS_SERIAL and FS_SRC set to a Compose project.
+    /// Draws Compose previews on a device. Run with LAGHU_SERIAL and LAGHU_SRC set to a Compose project.
     #[test] #[ignore] fn compose_previews_through_the_window() {
-        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let src = PathBuf::from(std::env::var("LAGHU_SRC").unwrap());
         let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists()).unwrap().to_path_buf();
         let before = crate::proc::Cmd::new("/usr/bin/find", &[&root.display().to_string(), "-name", "*.kt*"]).output().unwrap();
-        let serial = std::env::var("FS_SERIAL").unwrap();
+        let serial = std::env::var("LAGHU_SERIAL").unwrap();
         let mut w = open(&root);
         w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
         w.app.serial = serial;
-        for (line, name, provider, fails) in [(17, "CardPreview: Red card", None, false), (23, "NamedPreview", Some("dev.ferrostudio.compose.Names"), false), (25, "BrokenPreview", None, true)] {
+        for (line, name, provider, fails) in [(17, "CardPreview: Red card", None, false), (23, "NamedPreview", Some("dev.laghu.compose.Names"), false), (25, "BrokenPreview", None, true)] {
             w.app.open_file(&src, Some((line, 1)));
             for _ in 0..3 { w.frame(vec![]) }
             assert!(w.text.contains(name), "{}", w.text);
@@ -2329,7 +2346,7 @@ mod tests {
 
     /// Edits a layout with the mouse, in a project of its own.
     #[test] fn editing_a_layout_through_the_window() {
-        let root = std::env::temp_dir().join(format!("fs-design-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("laghu-design-{}", std::process::id()));
         let dir = root.join("app/src/main/res/layout");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")").unwrap();
@@ -2430,7 +2447,7 @@ mod tests {
         drag(&mut w, grip, grip + egui::vec2(100.0 * scale, 20.0 * scale));
         let v = layout::parse(&text(&w)).unwrap();
         assert!((dp(&v.kids[0], "layout_width") - 200.0).abs() <= 4.0 && (dp(&v.kids[0], "layout_height") - 60.0).abs() <= 4.0, "{}", text(&w));
-        if let Ok(out) = std::env::var("FS_OUT") {
+        if let Ok(out) = std::env::var("LAGHU_OUT") {
             // Every view of the palette that needs no library, for a build with the real tools.
             let mut t = first.to_string();
             for (i, n) in design::PALETTE.iter().enumerate() { if n.needs.is_empty() { t = design::apply(&t, &Edit::Drop { what: design::What::New(i), parent: 0, before: None, spot: Default::default() }).unwrap().0 } }
@@ -2442,7 +2459,7 @@ mod tests {
 
     /// Branches, a merge with conflicts and the history, in a repository of its own.
     #[test] fn git_through_the_window() {
-        let root = std::env::temp_dir().join(format!("fs-git-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("laghu-git-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let g = |a: &[&str]| git::cmd(&root, a).output().unwrap_or_else(|e| panic!("{a:?}: {e}"));
@@ -2511,13 +2528,13 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Runs single tests, whole files and tests on a device. Run with FS_SERIAL and FS_SRC set to the sample with tests.
+    /// Runs single tests, whole files and tests on a device. Run with LAGHU_SERIAL and LAGHU_SRC set to the sample with tests.
     #[test] #[ignore] fn testing_through_the_window() {
         use testing::State::*;
-        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let src = PathBuf::from(std::env::var("LAGHU_SRC").unwrap());
         let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists()).unwrap().to_path_buf();
         let mut w = open(&root);
-        w.app.serial = std::env::var("FS_SERIAL").unwrap();
+        w.app.serial = std::env::var("LAGHU_SERIAL").unwrap();
         let serial = w.app.serial.clone();
         w.until("ready", |w| w.app.devices.iter().any(|d| d.serial == serial) && w.app.project.as_ref().unwrap().index.symbols.iter().any(|s| s.name == "SumTest"));
         let got = |w: &Win| w.app.tests.cases.iter().map(|c| (c.name.clone(), c.state)).collect::<Vec<_>>();
@@ -2544,7 +2561,7 @@ mod tests {
         w.app.open_file(&src, Some((8, 5))); w.frame(vec![]);
         for _ in 0..2 { w.app.run_test_here(false); done(&mut w, "unchanged"); assert_eq!(got(&w), [("adds".to_string(), Passed)]) }
         // On the device, and only on the chosen one.
-        let dev = root.join("app/src/androidTest/java/dev/ferrostudio/tested/OnDevice.kt");
+        let dev = root.join("app/src/androidTest/java/dev/laghu/tested/OnDevice.kt");
         w.app.open_file(&dev, Some((10, 5))); w.frame(vec![]);
         w.app.run_test_here(false);
         done(&mut w, "on the device");
@@ -2555,7 +2572,7 @@ mod tests {
 
     /// Translates a string, adds and deletes one, and imports an SVG file, in a project of its own.
     #[test] fn resources_through_the_window() {
-        let root = std::env::temp_dir().join(format!("fs-resources-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("laghu-resources-{}", std::process::id()));
         let dir = root.join("app/src/main/res");
         std::fs::create_dir_all(dir.join("values")).unwrap();
         std::fs::create_dir_all(dir.join("mipmap-hdpi")).unwrap();
@@ -2612,7 +2629,7 @@ mod tests {
         if let Some(Dialog::Vector { name, .. }) = &mut w.app.dialog { *name = "my_star".into() }
         press(&mut w, "Import");
         assert!(w.app.dialog.is_none() && read("drawable/my_star.xml").starts_with("<vector"));
-        if let Ok(out) = std::env::var("FS_VECTOR") { std::fs::write(out, read("drawable/my_star.xml")).unwrap() }
+        if let Ok(out) = std::env::var("LAGHU_VECTOR") { std::fs::write(out, read("drawable/my_star.xml")).unwrap() }
         w.app.import_vector(&svg);
         press(&mut w, "Import");
         assert!(w.text.contains("exists already"));
@@ -2629,10 +2646,10 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Adds a library, a permission and an activity. With FS_SRC set it does so in that project, for a real build.
+    /// Adds a library, a permission and an activity. With LAGHU_SRC set it does so in that project, for a real build.
     #[test] fn project_helpers_through_the_window() {
-        let given = std::env::var("FS_HELP").ok().map(PathBuf::from);
-        let root = given.clone().unwrap_or(std::env::temp_dir().join(format!("fs-helpers-{}", std::process::id())));
+        let given = std::env::var("LAGHU_HELP").ok().map(PathBuf::from);
+        let root = given.clone().unwrap_or(std::env::temp_dir().join(format!("laghu-helpers-{}", std::process::id())));
         if given.is_none() {
             std::fs::create_dir_all(root.join("app/src/main/java/a/b")).unwrap();
             std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")").unwrap();
@@ -2683,11 +2700,11 @@ mod tests {
     /// Asks the real lists.
     #[test] #[ignore] fn newest_versions_from_the_net() {
         for (id, now) in [("androidx.core:core-ktx", "1.10.0"), ("com.squareup.okhttp3:okhttp", "4.0.0"), ("com.google.guava:guava", "30.0-android")] { let v = deps::latest(id, Some(now)); println!("{id} {v:?}"); assert!(deps::compare(&v.unwrap(), now).is_gt()) }
-        assert!(deps::latest("no.such.group.ferro:thing", None).is_err());
+        assert!(deps::latest("no.such.group.laghu:thing", None).is_err());
     }
 
     #[test] fn folding_and_several_cursors_through_the_window() {
-        let root = std::env::temp_dir().join(format!("fs-edit-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("laghu-edit-{}", std::process::id()));
         std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")").unwrap();
         std::fs::write(root.join("app/build.gradle.kts"), "plugins { id(\"com.android.application\") }").unwrap();
@@ -2762,5 +2779,27 @@ mod tests {
         assert!(w.app.dbg.breaks.values().all(|b| b.is_empty()));
         w.app.buffers.clear();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test] fn settings_from_the_old_name_are_taken_over() {
+        let root = std::env::temp_dir().join(format!("laghu-move-{}", std::process::id()));
+        let (old, new) = (root.join("ferrostudio"), root.join("laghu"));
+        let write = |f: PathBuf, t: &str| { std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, t).unwrap() };
+        let read = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default();
+        Config::take_over(&old, &new);
+        assert!(!new.exists(), "nothing to take over");
+        write(old.join("settings.conf"), "light=true\nrecent=/a b\n");
+        write(old.join("breakpoints/1.txt"), "3 /a b/X.kt\n");
+        write(old.join("servers/kotlin/bin/x"), "large");
+        Config::take_over(&old, &new);
+        assert_eq!((read(new.join("settings.conf")).as_str(), read(new.join("breakpoints/1.txt")).as_str()), ("light=true\nrecent=/a b\n", "3 /a b/X.kt\n"));
+        assert!(!new.join("servers").exists() && old.join("settings.conf").exists() && old.join("breakpoints/1.txt").exists());
+        // Later starts keep what was changed since.
+        write(new.join("settings.conf"), "light=false\n");
+        std::fs::remove_file(new.join("breakpoints/1.txt")).unwrap();
+        Config::take_over(&old, &new);
+        assert_eq!(read(new.join("settings.conf")), "light=false\n");
+        assert!(!new.join("breakpoints/1.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

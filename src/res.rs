@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(escape("a\\'b &lt; %1$s \\n"), "a\\'b &lt; %1$s \\n");
     }
     #[test] fn a_table_of_languages() {
-        let d = std::env::temp_dir().join(format!("fs-res-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("laghu-res-{}", std::process::id()));
         for (f, t) in [("values", X), ("values-de", "<resources><string name=\"e\">E</string><string name=\"only\">x</string></resources>"), ("values-night", "<resources><string name=\"n\">x</string></resources>")] { std::fs::create_dir_all(d.join(f)).unwrap(); std::fs::write(d.join(f).join("strings.xml"), t).unwrap() }
         let t = table(&d);
         assert_eq!((t.langs, t.rows.iter().map(|r| (r.key.as_str(), r.fixed, r.cells.iter().map(|c| c.is_some()).collect::<Vec<_>>())).collect::<Vec<_>>()), (vec!["".to_string(), "de".into()], vec![("app", true, vec![true, false]), ("e", false, vec![true, true]), ("only", false, vec![false, true])]));

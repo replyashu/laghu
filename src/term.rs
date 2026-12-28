@@ -47,7 +47,7 @@ impl Term {
         let mut k = Command::new(&c.program);
         k.args(&c.args).env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("LANG", std::env::var("LANG").unwrap_or("en_US.UTF-8".into())).envs(c.env.iter().map(|(a, b)| (a, b))).stdin(io()?).stdout(io()?).stderr(io()?);
         if let Some(d) = &c.cwd { k.current_dir(d); }
-        // Safety: only async-signal-safe calls between fork and exec. They make the terminal the child's own. A FerroStudio started in the background ignores Ctrl+C, which its shells must not take over.
+        // Safety: only async-signal-safe calls between fork and exec. They make the terminal the child's own. A Laghu started in the background ignores Ctrl+C, which its shells must not take over.
         unsafe { k.pre_exec(|| { if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 { return Err(std::io::Error::last_os_error()) } for s in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTSTP] { libc::signal(s, libc::SIG_DFL); } Ok(()) }); }
         let child = k.spawn().map_err(|e| format!("Could not start {}: {e}", c.program.display()))?;
         drop(k);
@@ -256,7 +256,7 @@ mod tests {
     }
     #[test] fn full_screen_programs_work() {
         if !std::path::Path::new("/usr/bin/vi").exists() { return }
-        let f = std::env::temp_dir().join(format!("fs-vi-{}", std::process::id()));
+        let f = std::env::temp_dir().join(format!("laghu-vi-{}", std::process::id()));
         let mut t = Term::start(&Cmd::new("/usr/bin/vi", &["-u", "NONE", "-n", &f.display().to_string()]), "vi", || {}).unwrap();
         wait(&mut t, "~");
         assert!(t.parser.screen().alternate_screen());

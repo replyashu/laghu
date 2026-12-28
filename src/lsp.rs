@@ -1,5 +1,5 @@
 //! A small Language Server Protocol client. A server is optional: it adds errors while typing, precise completion,
-//! hover, definitions, usages, rename and fixes to what FerroStudio can work out by itself.
+//! hover, definitions, usages, rename and fixes to what Laghu can work out by itself.
 use crate::complete::Item;
 use crate::project::Problem;
 use std::collections::HashMap;
@@ -183,7 +183,7 @@ impl Server {
             ("window", obj([("workDoneProgress", true.into())])),
         ]);
         let id = s.id(Ask::Init);
-        let _ = s.tx.send(request(id, "initialize", obj([("processId", (std::process::id() as usize).into()), ("clientInfo", obj([("name", "FerroStudio".into())])), ("rootUri", uri(root).into()), ("workspaceFolders", J::Arr(vec![folder])), ("capabilities", caps), ("initializationOptions", options)])));
+        let _ = s.tx.send(request(id, "initialize", obj([("processId", (std::process::id() as usize).into()), ("clientInfo", obj([("name", "Laghu".into())])), ("rootUri", uri(root).into()), ("workspaceFolders", J::Arr(vec![folder])), ("capabilities", caps), ("initializationOptions", options)])));
         s
     }
     pub fn start(c: &crate::proc::Cmd, root: &Path, lang: &'static str, got: impl Fn(Option<J>) + Send + 'static) -> Result<Server, String> {
@@ -383,7 +383,12 @@ pub const KINDS: [Kind; 2] = [
     Kind { lang: "kotlin", name: "Kotlin, by JetBrains", note: "An early version. Takes 1.1 GB on disk. Free to use, but parts of it are not open source.", mb: 371 },
     Kind { lang: "java", name: "Java, by Eclipse", note: "Open source (EPL 2.0). Needs JDK 25 or newer.", mb: 51 },
 ];
-pub fn home(lang: &str) -> PathBuf { crate::app::Config::dir().join("servers").join(lang) }
+/// Where a server is or will be. One that was downloaded under the program's old name stays there, because it is large.
+pub fn home(lang: &str) -> PathBuf { place(&crate::app::Config::dir(), &crate::app::Config::old_dir(), lang) }
+fn place(new: &Path, old: &Path, lang: &str) -> PathBuf {
+    let (n, o) = (new.join("servers").join(lang), old.join("servers").join(lang));
+    if !n.exists() && KINDS.iter().any(|k| k.lang == lang) && o.is_dir() { o } else { n }
+}
 fn on_path(n: &str) -> Option<PathBuf> { std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(n)).find(|p| p.is_file()) }
 /// Looks a few folders down, because archives differ in how they nest.
 fn below(d: &Path, depth: usize, ok: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -459,4 +464,14 @@ mod tests {
         assert_eq!(offset("ab", &obj([("line", 9.into()), ("character", 9.into())])), 2);
     }
     #[test] fn paths() { let p = Path::new("/a b/ü/x#.kt"); assert_eq!(uri(p), "file:///a%20b/%C3%BC/x%23.kt"); assert_eq!(path(&uri(p)).as_deref(), Some(p)); assert!(path("jdt://x").is_none()) }
+    #[test] fn a_server_from_the_old_name_is_still_used() {
+        let root = std::env::temp_dir().join(format!("laghu-place-{}", std::process::id()));
+        let (old, new) = (root.join("ferrostudio"), root.join("laghu"));
+        std::fs::create_dir_all(old.join("servers/kotlin")).unwrap();
+        std::fs::create_dir_all(old.join("servers/java-data")).unwrap();
+        assert_eq!((place(&new, &old, "kotlin"), place(&new, &old, "java"), place(&new, &old, "java-data")), (old.join("servers/kotlin"), new.join("servers/java"), new.join("servers/java-data")));
+        std::fs::create_dir_all(new.join("servers/kotlin")).unwrap();
+        assert_eq!(place(&new, &old, "kotlin"), new.join("servers/kotlin"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

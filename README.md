@@ -1,21 +1,35 @@
-# FerroStudio
+# Laghu
 
-**This is an unofficial beta.** It is not made by, connected with or approved by Google. It has been tested only on Macs with Apple chips, with an emulator and small sample projects, and not on a physical phone. Keep your projects in Git while you try it.
-
-A small native Android IDE written in Rust. The program is one binary of about 6.5 MB, with no JVM or browser engine inside.
+A small native Android IDE for the Mac, written in Rust. *Laghu* is Hindi and Sanskrit for small or light. The program is one binary of about 6.5 MB, with no JVM or browser engine inside.
 
 It drives the same tools Android Studio does: your project's Gradle wrapper, `adb`, the emulator and `sdkmanager`. Those are separate downloads, and they need the same disk space with any IDE.
+
+**This is an unofficial beta.** Please read this before you try it:
+
+- It is not made by, connected with or approved by Google.
+- It is not a full replacement for Android Studio. See [what is missing](#what-is-missing-compared-with-android-studio).
+- It edits your project's files. Keep your projects in Git and commit before you use it.
+- It has been tested only on a Mac with an Apple chip, with an emulator and small sample projects. It has never been tested on a physical phone.
+- The Linux and Windows code has not been built or tested.
+
+## Install
+
+1. Download the zip for Apple chips from [Releases](https://github.com/replyashu/laghu/releases) and unpack it.
+2. Move Laghu to your Applications folder and open it. macOS will block it the first time, because the app is not signed with an Apple Developer certificate.
+3. If you want to trust it, open System Settings, then Privacy & Security, scroll down and choose **Open Anyway**. If you would rather not, build it from source.
+
+Found a problem? Please open an [issue](https://github.com/replyashu/laghu/issues).
 
 ## Build it
 
 You need Rust 1.95 or newer.
 
-    ./packaging/macos.sh            # macOS: makes dist/FerroStudio.app
-    cargo build --release           # Linux or Windows: target/release/ferrostudio
+    ./packaging/macos.sh            # macOS: makes dist/Laghu.app
+    cargo build --release           # Linux or Windows: target/release/laghu
 
 The macOS script leaves only the app behind. Running `cargo build` or `cargo test` yourself creates a large `target` folder, which `cargo clean` removes.
 
-Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroStudio finds existing copies, including the JDK inside Android Studio. If there is no SDK, the SDK panel can download one on macOS and Linux.
+Building Android apps also needs a JDK (17 or newer) and an Android SDK. Laghu finds existing copies, including the JDK inside Android Studio. If there is no SDK, the SDK panel can download one on macOS and Linux.
 
 ## What works
 
@@ -79,7 +93,7 @@ Use Ctrl instead of Cmd on Linux and Windows.
 
 ## Debugging
 
-Click beside a line number to add a breakpoint, then choose Debug. The app starts, waits for the debugger, and stops at the line. A hollow dot means the running app has not loaded code for that line. Breakpoints are kept in FerroStudio's settings folder, not in your project.
+Click beside a line number to add a breakpoint, then choose Debug. The app starts, waits for the debugger, and stops at the line. A hollow dot means the running app has not loaded code for that line. Breakpoints are kept in Laghu's settings folder, not in your project.
 
 Watches read names, fields and indexes, such as `user.tags[0]`. They never run your app's code. Only one debugger can be attached to an app, so detach Android Studio first. The app must be a debuggable build.
 
@@ -87,12 +101,12 @@ On a Mac keyboard, F7 to F9 need the fn key unless function keys are set as stan
 
 ## Code analysis
 
-Choose Tools, then Code analysis. FerroStudio can use two servers, each optional:
+Choose Tools, then Code analysis. Laghu can use two servers, each optional:
 
 - Kotlin, by JetBrains: a 371 MB download that takes 1.1 GB on disk, and about 2 GB of memory while it runs. It is an early version, and parts of it are not open source.
 - Java, by Eclipse: a 51 MB download, open source under EPL 2.0, and about 1 GB of memory while it runs. It needs JDK 25 or newer. It also uses JDK 21, 17 or 25 to read the Gradle project, if one is installed.
 
-Downloads are checked against their published SHA-256 and kept in FerroStudio's settings folder. The Kotlin server also keeps an index in the system's cache folder, under JetBrains/IntelliJServer. A `kotlin-lsp` or `jdtls` already on the PATH works too. Analysis runs the project's Gradle build files, so it is turned on for each project separately.
+Downloads are checked against their published SHA-256 and kept in Laghu's settings folder. The Kotlin server also keeps an index in the system's cache folder, under JetBrains/IntelliJServer. A `kotlin-lsp` or `jdtls` already on the PATH works too. Analysis runs the project's Gradle build files, so it is turned on for each project separately.
 
 Java code sees `R` and the project's Kotlin classes only after a build. Each server renames within its own language, so check the other one after renaming something that both use.
 
@@ -108,6 +122,6 @@ Some tests need a built sample app, an emulator, a language server or the networ
 
 ## License
 
-FerroStudio is under the Apache License 2.0, see `LICENSE`. The software and fonts inside the app belong to their authors and are listed with their licenses in `THIRD_PARTY_NOTICES`. After changing dependencies, `packaging/notices.py` writes that file again and stops at a license that asks for more than a notice. Gradle's wrapper files in `assets/` are from the Gradle project, under the Apache License 2.0.
+Copyright 2026 Ashutosh. Laghu is under the Apache License 2.0, see `LICENSE`. The software and fonts inside the app belong to their authors and are listed with their licenses in `THIRD_PARTY_NOTICES`. After changing dependencies, `packaging/notices.py` writes that file again and stops at a license that asks for more than a notice. Gradle's wrapper files in `assets/` are from the Gradle project, under the Apache License 2.0.
 
 Android, Android Studio and Kotlin are names of their owners and are used here only to say what the program works with.

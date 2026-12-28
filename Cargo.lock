@@ -910,8 +910,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrostudio"
-version = "0.1.0"
+name = "laghu"
+version = "0.1.0-beta.1"
 dependencies = [
  "eframe",
  "libc",

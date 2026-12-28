@@ -1133,7 +1133,7 @@ impl App {
                 }
                 Dialog::Servers => {
                     ui.heading("Code analysis");
-                    ui.label("Shows errors while you type, and makes completion, usages, rename and fixes exact. It uses separate programs, which take much more memory than FerroStudio itself.");
+                    ui.label("Shows errors while you type, and makes completion, usages, rename and fixes exact. It uses separate programs, which take much more memory than Laghu itself.");
                     let root = self.project.as_ref().map(|p| p.root.clone());
                     let working = self.jobs.values().any(|(w, _)| matches!(w, Work::Sdk { .. }));
                     let mut any = false;

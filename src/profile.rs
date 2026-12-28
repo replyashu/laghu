@@ -12,7 +12,7 @@ pub struct Point { pub cpu: f32, pub other: f32, pub java: u32, pub native: u32,
 #[derive(Default)]
 pub struct Live { pub points: VecDeque<Point>, pub pid: u32, last: Option<(u64, u64, u64)>, net: Option<(u64, u64, f64)>, block: Vec<String> }
 
-/// A loop for the device's shell. Its input closes when FerroStudio ends in any way, and then `read` fails with 1 instead of waiting a second.
+/// A loop for the device's shell. Its input closes when Laghu ends in any way, and then `read` fails with 1 instead of waiting a second.
 pub fn script(app: &str) -> String {
     format!(r#"n=0; while true; do p=$(pidof {app}); p=${{p%% *}}; echo "@pid $p"; echo "@up $(cat /proc/uptime)"; if [ -n "$p" ]; then
 echo "@stat $(cat /proc/$p/stat)"; head -1 /proc/stat; u=$(stat -c %u /proc/$p)
@@ -113,7 +113,7 @@ pub fn read_samples(r: impl std::io::BufRead, secs: u32) -> Cpu {
 }
 
 /// Names this session's files on the device, so nothing else there is touched.
-fn remote(kind: &str) -> String { format!("/data/local/tmp/ferrostudio-{}-{}.{kind}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())) }
+fn remote(kind: &str) -> String { format!("/data/local/tmp/laghu-{}-{}.{kind}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())) }
 
 pub fn record(adb: &Path, serial: &str, app: &str, secs: u32) -> Result<Cpu, String> {
     let sh = |s: &str| sdk::adb(adb, serial, &["shell", s]).output();
@@ -391,9 +391,9 @@ mod tests {
         d.truncate(40);
         assert!(read_heap(&d).is_err());
     }
-    /// Reads a real dump. Run with FS_HPROF set.
+    /// Reads a real dump. Run with LAGHU_HPROF set.
     #[test] #[ignore] fn reads_a_real_dump() {
-        let b = std::fs::read(std::env::var("FS_HPROF").unwrap()).unwrap();
+        let b = std::fs::read(std::env::var("LAGHU_HPROF").unwrap()).unwrap();
         let t = std::time::Instant::now();
         let h = read_heap(&b).unwrap();
         println!("{} objects, {} bytes, {:?}", h.objects, h.bytes, t.elapsed());

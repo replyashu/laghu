@@ -61,7 +61,7 @@ pub fn picture(b: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
     Some(([w, h], b[from..].to_vec()))
 }
 pub fn screen(at: &At) -> Result<Shot, String> {
-    let f = format!("/data/local/tmp/ferrostudio-{}.xml", std::process::id());
+    let f = format!("/data/local/tmp/laghu-{}.xml", std::process::id());
     let shot = at.sh("screencap", &[])?;
     let xml = at.sh(&format!("uiautomator dump {f} >&2 && cat {f}; rm -f {f}"), &[])?;
     let xml = String::from_utf8_lossy(&xml);
@@ -89,7 +89,7 @@ fn entries(s: &str) -> Vec<Entry> {
 pub fn read(at: &At, path: &str) -> Result<Vec<u8>, String> { at.run(&["cat", path], &[]) }
 /// Replaces or creates a file. The old one stays whole until all of the new one has arrived.
 pub fn write(at: &At, path: &str, data: &[u8]) -> Result<(), String> {
-    let t = format!("{path}.ferrostudio-new");
+    let t = format!("{path}.laghu-new");
     let r = at.run(&["sh", "-c", "cat > \"$1\"", "sh", &t], data).and_then(|_| at.run(&["stat", "-c", "%s", &t], &[]));
     let whole = r.and_then(|n| if String::from_utf8_lossy(&n).trim() == data.len().to_string() { Ok(()) } else { Err("Not all of the file reached the device, so nothing was changed.".into()) });
     // Copying into the old file keeps its permissions.
@@ -157,7 +157,7 @@ fn fetch(at: &At, path: &str, dir: &Path) -> Result<(), String> {
 impl Db {
     pub fn open(at: &At, path: &str, sqlite: PathBuf) -> Result<Db, String> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!("ferrostudio-db-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!("laghu-db-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut d = Db { at: at.clone(), path: path.into(), tables: vec![], live: at.run(&["sh", "-c", "command -v sqlite3"], &[]).is_ok(), sqlite, dir };
         d.refresh()?;
@@ -174,7 +174,7 @@ impl Db {
     /// A page of a table. Rows that can be told apart have ids.
     pub fn page(&self, t: &str, from: usize, n: usize) -> Result<Rows, String> {
         let sql = |c: &str| format!("SELECT {c} FROM {} LIMIT {n} OFFSET {from}", name(t));
-        let Ok(mut r) = local(&self.sqlite, &self.file(), &sql("rowid AS ferro_id, *"), false) else { return local(&self.sqlite, &self.file(), &sql("*"), false) };
+        let Ok(mut r) = local(&self.sqlite, &self.file(), &sql("rowid AS laghu_id, *"), false) else { return local(&self.sqlite, &self.file(), &sql("*"), false) };
         if r.cols.is_empty() { r.cols = local(&self.sqlite, &self.file(), &format!("SELECT name FROM pragma_table_info({})", text(t)), false)?.rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect(); return Ok(r) }
         r.cols.remove(0);
         // Views have a rowid column too, but it is empty.
@@ -230,11 +230,11 @@ mod tests {
         for s in ["delete from a", "select 1; drop table a", "pragma user_version = 3", "with x as (select 1) delete from a", "", "vacuum"] { assert!(!reads(s), "{s}") }
         assert!(plain("select 1;\n .shell rm x").is_err());
     }
-    /// Files and databases of a real app. Run with FS_SERIAL and FS_APP set.
+    /// Files and databases of a real app. Run with LAGHU_SERIAL and LAGHU_APP set.
     #[test] #[ignore] fn reads_and_changes_app_data() {
         let env = |k| std::env::var(k).unwrap();
         let t = sdk::Tools::detect(None, None);
-        let at = At { adb: t.adb().unwrap(), serial: env("FS_SERIAL"), app: env("FS_APP") };
+        let at = At { adb: t.adb().unwrap(), serial: env("LAGHU_SERIAL"), app: env("LAGHU_APP") };
         let odd = "files/it's $HOME \"x\".txt";
         at.run(&["mkdir", "-p", "files"], &[]).unwrap();
         let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
@@ -243,7 +243,7 @@ mod tests {
         assert!(list(&at, "files").unwrap().iter().any(|e| e.name == "it's $HOME \"x\".txt" && e.size == 200_000));
         write(&at, odd, b"short").unwrap();
         assert_eq!(read(&at, odd).unwrap(), b"short");
-        assert_eq!(list(&at, "files").unwrap().iter().filter(|e| e.name.contains("ferrostudio-new")).count(), 0);
+        assert_eq!(list(&at, "files").unwrap().iter().filter(|e| e.name.contains("laghu-new")).count(), 0);
         delete(&at, odd).unwrap();
         assert!(read(&at, odd).is_err() && delete(&at, "").is_err() && delete(&at, "../other").is_err() && list(&at, "nothing here").is_err());
         let _ = at.run(&["mkdir", "-p", "databases"], &[]);

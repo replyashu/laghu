@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(at(&b), "package p\n\nimport android.widget.TextView\n\nval t: TextView|");
     }
     #[test] fn save_refuses_to_overwrite_outside_changes() {
-        let p = std::env::temp_dir().join(format!("fs-save-{}.kt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("laghu-save-{}.kt", std::process::id()));
         std::fs::write(&p, "one").unwrap();
         let mut b = Buffer::open(&p).unwrap();
         b.text = "mine".into();

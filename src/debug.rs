@@ -671,7 +671,7 @@ mod tests {
     /// Debugs a real JVM. Skipped where no JDK is installed.
     #[test] fn debugs_a_real_program() {
         let Some(jdk) = sdk::Tools::detect(None, None).jdk else { eprintln!("no JDK, skipped"); return };
-        let dir = std::env::temp_dir().join(format!("fs-debug-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("laghu-debug-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("demo")).unwrap();
         let src = dir.join("demo/Main.java");
         std::fs::write(&src, r#"package demo;
@@ -761,10 +761,10 @@ public class Main {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Debugs the scratch app on an emulator. Run with FS_SERIAL, FS_APP and FS_SRC set, and `--ignored`.
+    /// Debugs the scratch app on an emulator. Run with LAGHU_SERIAL, LAGHU_APP and LAGHU_SRC set, and `--ignored`.
     #[test] #[ignore] fn debugs_on_android() {
         let env = |k: &str| std::env::var(k).unwrap();
-        let (adb, serial, app, src) = (sdk::Tools::detect(None, None).adb().unwrap(), env("FS_SERIAL"), env("FS_APP"), PathBuf::from(env("FS_SRC")));
+        let (adb, serial, app, src) = (sdk::Tools::detect(None, None).adb().unwrap(), env("LAGHU_SERIAL"), env("LAGHU_APP"), PathBuf::from(env("LAGHU_SRC")));
         let text = std::fs::read_to_string(&src).unwrap();
         let line = |t: &str| text.lines().position(|l| l.contains(t)).unwrap() + 1;
         let bp = |t: &str| Break { path: src.clone(), line: line(t), pkg: app.clone(), file: "MainActivity.kt".into() };

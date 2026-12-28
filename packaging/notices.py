@@ -32,7 +32,7 @@ def add(text, who):
     texts.setdefault(" ".join(text.split()), ("\n".join(l.rstrip() for l in text.strip().splitlines()), []))[1].append(who)
 for name, version in used:
     p = packages[(name, version[1:])]
-    if name == "ferrostudio": continue
+    if name == "laghu": continue
     lic, who = p["license"] or "", f"{name} {version[1:]}"
     if not lic or not fine(lic): sys.exit(f"{who} has the license {lic or 'unknown'}, which needs a look.")
     rows.append(f"{who}  |  {lic}  |  {p['repository'] or ''}")
@@ -58,7 +58,7 @@ page = re.sub(r"(?s)<(style|head)>.*?</\1>|<pre>.*?</pre>", "", page)
 add(re.sub(r"\s*\n\s*", "\n", html.unescape(re.sub(r"<[^>]+>", "", page))), "Rust standard library")
 for f in ("MIT.txt", "Apache-2.0.txt", "Unicode-3.0.txt"): add(open(os.path.join(doc, "licenses", f), encoding="utf-8").read(), "Rust standard library")
 
-out = ["THIRD-PARTY NOTICES", "", "FerroStudio contains the software and fonts below. Each belongs to its authors and is used under its own license.",
+out = ["THIRD-PARTY NOTICES", "", "Laghu contains the software and fonts below. Each belongs to its authors and is used under its own license.",
        "Where a project offers a choice of licenses, any of them that asks only for a notice applies. No GPL terms are chosen.", "",
        "Fonts: Hack, Noto Emoji, Ubuntu Light, emoji-icon-font and egui-icons, from epaint_default_fonts.",
        "Gradle wrapper: Copyright the Gradle authors, Apache License 2.0, https://github.com/gradle/gradle",

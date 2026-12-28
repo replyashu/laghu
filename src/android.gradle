@@ -1,4 +1,4 @@
-// Written by FerroStudio. Tells the Java language server about the sources and libraries of Android modules.
+// Written by Laghu. Tells the Java language server about the sources and libraries of Android modules.
 // It is passed on the command line and changes nothing in the project.
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.plugins.ide.eclipse.model.Library

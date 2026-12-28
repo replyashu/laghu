@@ -276,7 +276,7 @@ pub fn fuzzy(q: &str, s: &str) -> Option<i32> {
 mod tests {
     use super::*;
     #[test] fn finds_modules_and_variants() {
-        let d = std::env::temp_dir().join(format!("fs-mod-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("laghu-mod-{}", std::process::id()));
         for m in ["app", "core/ui"] { std::fs::create_dir_all(d.join(m)).unwrap() }
         std::fs::write(d.join("settings.gradle.kts"), "include(\":app\")\n// include(\":old\")\ninclude(\":core:ui\")").unwrap();
         std::fs::write(d.join("app/build.gradle.kts"), "plugins { id(\"com.android.application\") }\nandroid { buildTypes { release { isMinifyEnabled = false }\n create(\"staging\") { } }\n productFlavors { create(\"free\") { dimension = \"x\" }\n create(\"paid\") { } } }").unwrap();
