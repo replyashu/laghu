@@ -23,6 +23,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Build | Build, bundle, unit tests, lint, dependencies, clean. Errors are listed and underlined in the editor |
 | Run | Install and launch on a phone or emulator, Logcat with level, text and app filters |
 | Debug | Breakpoints in Kotlin and Java, step over, into and out, pause, call stack, threads, variables, watches, pause on crashes, attach to a running app |
+| Release | Create a signing key, build a signed APK or app bundle (Build, then Build signed release) |
 | Devices | List devices, create and start emulators, take screenshots |
 | Layouts | Live XML layout preview (approximate), click a view to jump to its code |
 | Other | SDK package manager, APK analyzer, Git status, diff, commit, pull and push, command runner |
@@ -34,7 +35,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 - Compose preview, and drag-and-drop layout editing
 - Full Kotlin and Java analysis. Completion reads declarations and class files, so it cannot infer every type, and errors appear after a build instead of while typing
 - Safe refactoring, such as renaming a class everywhere
-- Database, network and layout inspectors, and release signing screens
+- Database, network and layout inspectors
 - A full terminal: the command runner does not support programs that take over the screen, such as `vim`
 
 Files of several thousand lines open and edit fine, but use a few hundred MB of memory while they are open.
@@ -62,10 +63,14 @@ Watches read names, fields and indexes, such as `user.tags[0]`. They never run y
 
 On a Mac keyboard, F7 to F9 need the fn key unless function keys are set as standard.
 
+## Signing
+
+Signed files go to the module's `release` folder. Passwords are passed to Google's and Java's signing tools through their environment, and are never saved or written to the build log. Only the keystore's location and key name are remembered.
+
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `sign.rs` makes keys and signs releases. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
 
-Two tests need an emulator and are skipped by default: `debugs_on_android` and `debugging_through_the_window`. Their comments say what to set.
+Three tests need a built sample app, two of them also an emulator, and are skipped by default: `debugs_on_android`, `debugging_through_the_window` and `signing_through_the_window`. Their comments say what to set.
 
 Gradle's wrapper files in `assets/` are from the Gradle project, under the Apache License 2.0.

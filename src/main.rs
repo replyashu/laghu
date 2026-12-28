@@ -11,6 +11,7 @@ mod panels;
 mod proc;
 mod project;
 mod sdk;
+mod sign;
 mod syntax;
 mod templates;
 

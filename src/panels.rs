@@ -5,7 +5,7 @@ use crate::proc::{Cmd, Console};
 use crate::project::{self, fuzzy};
 use crate::syntax::Lang;
 use crate::templates::{self, Template};
-use crate::{apk, logcat, sdk};
+use crate::{apk, logcat, sdk, sign};
 use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, vec2};
 use std::path::{Path, PathBuf};
 
@@ -535,6 +535,7 @@ impl App {
         let Some(mut d) = self.dialog.take() else { return };
         let ctx = self.ctx.clone();
         let mut keep = true;
+        let mut next: Option<Dialog> = None;
         let r = egui::Modal::new(egui::Id::unique("dialog")).show(&ctx, |ui| {
             ui.set_width(440.0);
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -556,6 +557,71 @@ impl App {
                         if ui.button("Create project").clicked() {
                             let dir = parent.join(name.replace(' ', ""));
                             match templates::create(&dir, name.trim(), pkg, *kind, self.tools.sdk.as_deref()) { Ok(()) => { keep = false; self.open_project(dir) } Err(e) => *error = e }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::Sign { variant, bundle, store, alias, pass, key_pass, error } => {
+                    ui.heading("Build signed release");
+                    let vars = self.current_module().map(|m| m.variants).unwrap_or_default();
+                    egui::Grid::new("sign").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label("Format"); ui.horizontal(|ui| { ui.radio_value(bundle, true, "App bundle, for Google Play"); ui.radio_value(bundle, false, "APK"); }); ui.end_row();
+                        ui.label("Variant"); egui::ComboBox::from_id_salt("sv").selected_text(variant.as_str()).show_ui(ui, |ui| for v in vars { ui.selectable_value(variant, v.clone(), v); }); ui.end_row();
+                        ui.label("Keystore"); ui.horizontal(|ui| {
+                            ui.label(store.file_name().map_or("None chosen".into(), |n| n.to_string_lossy())).on_hover_text(store.display().to_string());
+                            if ui.small_button("Choose").clicked() && let Some(f) = rfd::FileDialog::new().pick_file() { *store = f; alias.clear() }
+                            if ui.small_button("Create new").clicked() { next = Some(Dialog::NewKey { store: sdk::home().join("upload-key.jks"), alias: "upload".into(), name: String::new(), org: String::new(), pass: String::new(), again: String::new(), error: String::new() }) }
+                        }); ui.end_row();
+                        ui.label("Password"); ui.add(egui::TextEdit::singleline(pass).password(true).desired_width(280.0)); ui.end_row();
+                        ui.label("Key name"); ui.add(egui::TextEdit::singleline(alias).hint_text("Found automatically if there is one").desired_width(280.0)); ui.end_row();
+                        ui.label("Key password"); ui.add(egui::TextEdit::singleline(key_pass).password(true).hint_text("Same as above").desired_width(280.0)); ui.end_row();
+                    });
+                    ui.weak("Passwords are used once and not saved.");
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Build and sign").clicked() || enter {
+                            match sign::aliases(&self.tools, store, pass) {
+                                Err(e) => *error = e,
+                                Ok(v) => {
+                                    if alias.trim().is_empty() && v.len() == 1 { *alias = v[0].clone() }
+                                    if !v.iter().any(|a| a.eq_ignore_ascii_case(alias.trim())) { *error = format!("Choose one of these key names: {}", v.join(", ")) }
+                                    else if let Some(module) = self.current_module() {
+                                        keep = false;
+                                        self.cfg.keystore = Some(store.clone());
+                                        self.cfg.key_alias = alias.trim().into();
+                                        self.cfg.save();
+                                        let key = std::sync::Arc::new(sign::Key { store: store.clone(), pass: std::mem::take(pass), alias: alias.trim().into(), key_pass: std::mem::take(key_pass) });
+                                        let t = self.task_for(if *bundle { "bundle" } else { "assemble" }, variant);
+                                        self.gradle(&[&t], After::Sign { module, variant: variant.clone(), bundle: *bundle, key });
+                                    }
+                                }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::NewKey { store, alias, name, org, pass, again, error } => {
+                    ui.heading("Create a signing key");
+                    ui.label("Keep this file and its password safe, and back them up. Without them you can't update an app you signed yourself.");
+                    egui::Grid::new("key").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label("Save as"); ui.horizontal(|ui| { ui.label(store.display().to_string()); if ui.small_button("Change").clicked() && let Some(f) = rfd::FileDialog::new().set_file_name("upload-key.jks").save_file() { *store = f } }); ui.end_row();
+                        ui.label("Key name"); ui.add(egui::TextEdit::singleline(alias).desired_width(280.0)); ui.end_row();
+                        ui.label("Your name"); ui.add(egui::TextEdit::singleline(name).desired_width(280.0)); ui.end_row();
+                        ui.label("Organization"); ui.add(egui::TextEdit::singleline(org).hint_text("Optional").desired_width(280.0)); ui.end_row();
+                        ui.label("Password"); ui.add(egui::TextEdit::singleline(pass).password(true).desired_width(280.0)); ui.end_row();
+                        ui.label("Password again"); ui.add(egui::TextEdit::singleline(again).password(true).desired_width(280.0)); ui.end_row();
+                    });
+                    ui.weak("Your name and organization become part of every app signed with this key.");
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Create key").clicked() {
+                            if pass != again { *error = "The passwords don't match.".into() } else {
+                                let k = sign::Key { store: store.clone(), pass: pass.clone(), alias: alias.trim().into(), key_pass: String::new() };
+                                match sign::create(&self.tools, &k, name, org) {
+                                    Ok(()) => { self.sign_dialog(); next = self.dialog.take().map(|d| match d { Dialog::Sign { variant, bundle, .. } => Dialog::Sign { variant, bundle, store: k.store, alias: k.alias, pass: k.pass, key_pass: String::new(), error: String::new() }, d => d }); keep = next.is_some() }
+                                    Err(e) => *error = e,
+                                }
+                            }
                         }
                         if ui.button("Cancel").clicked() { keep = false }
                     });
@@ -635,7 +701,7 @@ impl App {
                 }
             }
         });
-        if keep && !r.should_close() && self.dialog.is_none() { self.dialog = Some(d) }
+        if next.is_some() { self.dialog = next } else if keep && !r.should_close() && self.dialog.is_none() { self.dialog = Some(d) }
     }
 
     fn replace_in_files(&mut self) {

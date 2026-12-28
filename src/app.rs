@@ -6,7 +6,7 @@ use crate::proc::{Cmd, Console, Event, Job, JobId};
 use crate::project::{self, Hit, Index, Module, Problem, Symbol};
 use crate::sdk::{self, Device, Package, Tools};
 use crate::templates::Template;
-use crate::{apk, layout, logcat};
+use crate::{apk, layout, logcat, sign};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
-    Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev),
+    Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>),
 }
 
 /// What a running process is for, and what follows if it succeeds.
@@ -25,7 +25,7 @@ pub enum Work {
     Logcat(String), Terminal, Sdk { refresh: bool }, Emulator,
 }
 #[derive(Clone)]
-pub enum After { Nothing, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String } }
+pub enum After { Nothing, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug }
@@ -38,10 +38,12 @@ pub struct Git { pub branch: String, pub files: Vec<(String, String)>, pub log: 
 pub struct Project { pub root: PathBuf, pub modules: Vec<Module>, pub index: Index, pub indexing: bool, pub git: Option<Git> }
 
 #[derive(Default)]
-pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk: Option<PathBuf>, pub light: bool, pub size: f32 }
+pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk: Option<PathBuf>, pub light: bool, pub size: f32, pub keystore: Option<PathBuf>, pub key_alias: String }
 
 impl Config {
     fn path() -> PathBuf {
+        // Tests must not touch the person's own settings.
+        if cfg!(test) { return std::env::temp_dir().join(format!("fs-settings-{}/settings.conf", std::process::id())) }
         let base = if cfg!(target_os = "macos") { sdk::home().join("Library/Application Support") } else { std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(sdk::home().join(".config")) };
         base.join("ferrostudio/settings.conf")
     }
@@ -49,7 +51,7 @@ impl Config {
         let mut c = Config { size: 13.0, ..Default::default() };
         for l in std::fs::read_to_string(Self::path()).unwrap_or_default().lines() {
             let Some((k, v)) = l.split_once('=') else { continue };
-            match k { "recent" => c.recents.push(v.into()), "sdk" => c.sdk = Some(v.into()), "jdk" => c.jdk = Some(v.into()), "light" => c.light = v == "true", "size" => c.size = v.parse::<f32>().unwrap_or(13.0).clamp(9.0, 28.0), _ => {} }
+            match k { "recent" => c.recents.push(v.into()), "sdk" => c.sdk = Some(v.into()), "jdk" => c.jdk = Some(v.into()), "keystore" => c.keystore = Some(v.into()), "key_alias" => c.key_alias = v.into(), "light" => c.light = v == "true", "size" => c.size = v.parse::<f32>().unwrap_or(13.0).clamp(9.0, 28.0), _ => {} }
         }
         c
     }
@@ -57,6 +59,8 @@ impl Config {
         let mut s = format!("light={}\nsize={}\n", self.light, self.size);
         if let Some(p) = &self.sdk { s += &format!("sdk={}\n", p.display()) }
         if let Some(p) = &self.jdk { s += &format!("jdk={}\n", p.display()) }
+        // Where the signing key is, but never its password.
+        if let Some(p) = &self.keystore { s += &format!("keystore={}\nkey_alias={}\n", p.display(), self.key_alias) }
         for r in self.recents.iter().take(10) { s += &format!("recent={}\n", r.display()) }
         let p = Self::path();
         let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(p, s));
@@ -72,6 +76,8 @@ pub enum Dialog {
     Quit,
     OpenProject(PathBuf),
     Replace,
+    Sign { variant: String, bundle: bool, store: PathBuf, alias: String, pass: String, key_pass: String, error: String },
+    NewKey { store: PathBuf, alias: String, name: String, org: String, pass: String, again: String, error: String },
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -319,8 +325,9 @@ impl App {
     }
     pub fn current_module(&self) -> Option<Module> { self.project.as_ref()?.modules.iter().find(|m| m.name == self.module).cloned() }
     /// ":app" and "assemble" become ":app:assembleDebug".
-    pub fn task_name(&self, verb: &str) -> String {
-        let mut v = self.variant.clone();
+    pub fn task_name(&self, verb: &str) -> String { self.task_for(verb, &self.variant) }
+    pub fn task_for(&self, verb: &str, variant: &str) -> String {
+        let mut v = variant.to_string();
         if let Some(f) = v.get_mut(..1) { f.make_ascii_uppercase() }
         format!("{}:{verb}{v}", if self.module == ":" { "" } else { &self.module })
     }
@@ -335,6 +342,11 @@ impl App {
         }
         let (variant, serial) = (self.variant.clone(), self.serial.clone());
         self.build_variant(After::Run { module, variant, serial, debug });
+    }
+    pub fn sign_dialog(&mut self) {
+        let Some(m) = self.current_module().filter(|m| m.app) else { self.notify("Pick an app module to sign.", true); return };
+        let variant = m.variants.iter().find(|v| v.to_lowercase().ends_with("release")).or(m.variants.last()).cloned().unwrap_or_default();
+        self.dialog = Some(Dialog::Sign { variant, bundle: true, store: self.cfg.keystore.clone().unwrap_or_default(), alias: self.cfg.key_alias.clone(), pass: String::new(), key_pass: String::new(), error: String::new() });
     }
     pub fn sdk_job(&mut self, c: Cmd, refresh: bool) {
         if self.jobs.values().any(|(w, _)| matches!(w, Work::Sdk { .. })) { self.notify("Wait for the current SDK task to finish.", true); return }
@@ -367,6 +379,15 @@ impl App {
                 match after {
                     After::Nothing => {}
                     After::Apk { module, variant } => match project::built_apk(&module, &variant) { Some((p, _)) => self.analyze(p), None => self.notify("Gradle finished but no APK was found for this variant.", true) },
+                    After::Sign { module, variant, bundle, key } => {
+                        let input = if bundle { sign::built_bundle(&module.dir, &variant) } else { project::built_apk(&module, &variant).map(|x| x.0) };
+                        let Some(input) = input else { self.notify("Gradle finished but nothing was found to sign for this variant.", true); return };
+                        let name = module.name.trim_matches(':').replace(':', "-");
+                        let out = module.dir.join("release").join(format!("{}-{variant}.{}", if name.is_empty() { "app" } else { &name }, if bundle { "aab" } else { "apk" }));
+                        self.build_label = "Signing".into();
+                        let t = self.tools.clone();
+                        self.task(move || Msg::Signed(if bundle { sign::bundle(&t, &key, &input, &out) } else { sign::apk(&t, &key, &input, &out) }.map(|sum| (out, sum))));
+                    }
                     After::Run { module, variant, serial, debug } => {
                         let (Some((apk, app)), Some(adb)) = (project::built_apk(&module, &variant), self.tools.adb()) else { self.notify("Gradle finished but no APK was found for this variant.", true); return };
                         self.build.line(format!("$ adb install {}", apk.display()));
@@ -459,6 +480,14 @@ impl App {
                 Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
                 Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
                 Msg::Debug(t, e) => if t == self.dbg.turn { self.debug_event(e) },
+                Msg::Signed(Ok((p, sum))) => {
+                    self.build_label = format!("Signed {}", p.file_name().unwrap_or_default().to_string_lossy());
+                    self.build.line(format!("Signed: {}", p.display()));
+                    if !sum.is_empty() { self.build.line(format!("Certificate SHA-256: {sum}")) }
+                    self.pane = Some(Pane::Build);
+                    self.dirs.clear();
+                }
+                Msg::Signed(Err(e)) => { self.build_label = "Signing failed".into(); self.build.line(format!("error: {e}")); self.pane = Some(Pane::Build); self.notify(e, true) }
                 Msg::Apk(Ok(r)) => self.apk = Some(r),
                 Msg::Apk(Err(e)) => self.notify(e, true),
             }
@@ -581,6 +610,7 @@ impl App {
                 ui.set_min_width(240.0);
                 if item(ui, "Build APK", Some(cmd(Key::F9))) { act = Some(Box::new(|a| a.build_variant(After::Nothing))) }
                 if item(ui, "Build app bundle", None) { act = Some(Box::new(|a| { let t = a.task_name("bundle"); a.gradle(&[&t], After::Nothing) })) }
+                if item(ui, "Build signed release…", None) { act = Some(Box::new(App::sign_dialog)) }
                 if item(ui, "Build and analyze APK", None) { act = Some(Box::new(|a| if let Some(module) = a.current_module() { let variant = a.variant.clone(); a.build_variant(After::Apk { module, variant }) })) }
                 ui.separator();
                 if item(ui, "Run unit tests", None) { act = Some(Box::new(|a| { let t = format!("{}UnitTest", a.task_name("test")); a.gradle(&[&t], After::Nothing) })) }
@@ -942,18 +972,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Win { app: App, ctx: egui::Context, t: f64, text: String }
+    struct Win { app: App, ctx: egui::Context, t: f64, text: String, spots: Vec<(String, egui::Pos2)> }
     impl Win {
         fn frame(&mut self, events: Vec<egui::Event>) {
             self.t += 0.05;
             let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360.0, 860.0))), time: Some(self.t), events, focused: true, ..Default::default() };
             let (app, mut f) = (&mut self.app, eframe::Frame::_new_kittest());
             let mut out = self.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut f));
-            fn walk(s: &egui::Shape, t: &mut String) { match s { egui::Shape::Text(x) => { t.push_str(x.galley.text()); t.push('\n') } egui::Shape::Vec(v) => for s in v { walk(s, t) }, _ => {} } }
-            self.text.clear();
-            for s in &out.shapes { walk(&s.shape, &mut self.text) }
+            fn walk(s: &egui::Shape, t: &mut Vec<(String, egui::Pos2)>) { match s { egui::Shape::Text(x) => t.push((x.galley.text().into(), x.visual_bounding_rect().center())), egui::Shape::Vec(v) => for s in v { walk(s, t) }, _ => {} } }
+            self.spots.clear();
+            for s in &out.shapes { walk(&s.shape, &mut self.spots) }
+            self.text = self.spots.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join("\n");
             out.textures_delta.clear();
         }
+        fn find(&self, t: &str) -> (f32, f32) { let p = self.spots.iter().rfind(|s| s.0 == t).unwrap_or_else(|| panic!("no {t} in\n{}", self.text)).1; (p.x, p.y) }
         fn click(&mut self, x: f32, y: f32) {
             let pos = egui::pos2(x, y);
             let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: M::NONE };
@@ -963,18 +995,47 @@ mod tests {
         }
         fn key(&mut self, key: Key, modifiers: M) { for pressed in [true, false] { self.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]) } }
         fn until(&mut self, what: &str, f: impl Fn(&Win) -> bool) {
-            let end = Instant::now() + Duration::from_secs(20);
-            while !f(self) { assert!(Instant::now() < end, "timed out: {what}\nstatus {}\n{}", self.app.dbg.status, self.text); std::thread::sleep(Duration::from_millis(30)); self.frame(vec![]) }
+            let end = Instant::now() + Duration::from_secs(50);
+            while !f(self) { assert!(Instant::now() < end, "timed out: {what}\nstatus {} {}\n{}", self.app.dbg.status, self.app.build_label, self.text); std::thread::sleep(Duration::from_millis(30)); self.frame(vec![]) }
         }
+    }
+    fn open(root: &Path) -> Win {
+        let ctx = egui::Context::default();
+        let app = App::new(&ctx, Some(root.into()));
+        Win { app, ctx, t: 0.0, text: String::new(), spots: vec![] }
+    }
+    /// Signs through the dialogs. Run with FS_SRC set.
+    #[test] #[ignore] fn signing_through_the_window() {
+        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let root = src.ancestors().find(|p| p.join("settings.gradle.kts").is_file()).unwrap().to_path_buf();
+        let mut w = open(&root);
+        let store = std::env::temp_dir().join(format!("fs-win-{}.jks", std::process::id()));
+        w.app.dialog = Some(Dialog::NewKey { store: store.clone(), alias: "upload".into(), name: "Ada".into(), org: String::new(), pass: "secret-pw-1".into(), again: "secret-pw-1".into(), error: String::new() });
+        for _ in 0..3 { w.frame(vec![]) }
+        let (x, y) = w.find("Create key"); w.click(x, y);
+        assert!(matches!(&w.app.dialog, Some(Dialog::Sign { store: s, .. }) if *s == store), "{}", w.text);
+        for bundle in [false, true] {
+            if bundle { w.app.sign_dialog(); }
+            if let Some(Dialog::Sign { bundle: b, pass, variant, .. }) = &mut w.app.dialog { *b = bundle; *pass = "wrong".into(); assert_eq!(variant, "release") }
+            for _ in 0..3 { w.frame(vec![]) }
+            let (x, y) = w.find("Build and sign"); w.click(x, y); w.frame(vec![]);
+            assert!(w.text.contains("does not open this keystore"), "{}", w.text);
+            if let Some(Dialog::Sign { pass, .. }) = &mut w.app.dialog { *pass = "secret-pw-1".into() }
+            w.frame(vec![]);
+            let (x, y) = w.find("Build and sign"); w.click(x, y);
+            assert!(w.app.building(), "{}", w.text);
+            w.until("signed", |w| w.app.build_label.starts_with("Sign") && w.app.build_label.contains(if bundle { "aab" } else { "apk" }) || w.app.build_label.contains("ailed"));
+            assert!(w.app.build_label.starts_with("Signed app-release"), "{}\n{}", w.app.build_label, w.app.build.lines.join("\n"));
+        }
+        assert!(!w.app.build.lines.join("\n").contains("secret-pw") && !std::fs::read_to_string(Config::path()).unwrap().contains("secret-pw"));
+        std::fs::remove_file(store).unwrap();
     }
     /// The whole window against the scratch app. Run with FS_SERIAL, FS_APP and FS_SRC set and HOME pointing at an empty folder.
     #[test] #[ignore] fn debugging_through_the_window() {
         let env = |k: &str| std::env::var(k).unwrap();
         let src = PathBuf::from(env("FS_SRC"));
         let root = src.ancestors().find(|p| p.join("settings.gradle.kts").is_file()).unwrap().to_path_buf();
-        let ctx = egui::Context::default();
-        let app = App::new(&ctx, Some(root.clone()));
-        let mut w = Win { app, ctx, t: 0.0, text: String::new() };
+        let mut w = open(&root);
         let serial = env("FS_SERIAL");
         w.until("index", |w| w.app.project.as_ref().is_some_and(|p| !p.index.files.is_empty()));
         w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
@@ -998,9 +1059,10 @@ mod tests {
         w.app.breaks_changed();
         let saved = std::fs::read_to_string(App::breaks_file(&root)).unwrap(); assert!(saved.starts_with("19 "), "{saved}"); assert!(!App::breaks_file(&root).starts_with(&root));
 
-        let adb = w.app.tools.adb().unwrap();
         w.app.dbg.watches = vec!["user.tags[0]".into()];
-        w.app.start_debug(Target::Launch { adb, serial: serial.clone(), app: env("FS_APP") }, serial, env("FS_APP"));
+        // The Debug shortcut: a real Gradle build, install, launch and stop.
+        w.key(Key::D, M::COMMAND.plus(M::SHIFT));
+        assert!(w.app.building(), "{:?}", w.app.note.as_ref().map(|n| &n.0));
         w.until("pause", |w| w.app.dbg.paused && !w.app.dbg.vars.is_empty());
         w.frame(vec![]);
         for t in ["Stopped at a breakpoint", "MainActivity.onCreate  MainActivity.kt:19", "savedInstanceState", "\"red\"", "Step over"] { assert!(w.text.contains(t), "missing {t}\n{}", w.text) }
