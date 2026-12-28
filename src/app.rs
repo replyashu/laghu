@@ -1,0 +1,782 @@
+//! Application state, background work and the main window.
+use crate::classfile::Library;
+use crate::editor::{Buffer, Theme};
+use crate::proc::{Cmd, Console, Event, Job, JobId};
+use crate::project::{self, Hit, Index, Module, Problem, Symbol};
+use crate::sdk::{self, Device, Package, Tools};
+use crate::templates::Template;
+use crate::{apk, layout, logcat};
+use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub enum Msg {
+    Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
+    Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>),
+}
+
+/// What a running process is for, and what follows if it succeeds.
+pub enum Work {
+    Build(After), Install { serial: String, app: String, apk: PathBuf }, Launch,
+    Logcat(String), Terminal, Sdk { refresh: bool }, Emulator,
+}
+#[derive(Clone)]
+pub enum After { Nothing, Run { module: Module, variant: String, serial: String }, Apk { module: Module, variant: String } }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side { Files, Structure, Git }
+
+#[derive(Default, Clone)]
+pub struct Git { pub branch: String, pub files: Vec<(String, String)>, pub log: Vec<String> }
+
+pub struct Project { pub root: PathBuf, pub modules: Vec<Module>, pub index: Index, pub indexing: bool, pub git: Option<Git> }
+
+#[derive(Default)]
+pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk: Option<PathBuf>, pub light: bool, pub size: f32 }
+
+impl Config {
+    fn path() -> PathBuf {
+        let base = if cfg!(target_os = "macos") { sdk::home().join("Library/Application Support") } else { std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(sdk::home().join(".config")) };
+        base.join("ferrostudio/settings.conf")
+    }
+    fn load() -> Config {
+        let mut c = Config { size: 13.0, ..Default::default() };
+        for l in std::fs::read_to_string(Self::path()).unwrap_or_default().lines() {
+            let Some((k, v)) = l.split_once('=') else { continue };
+            match k { "recent" => c.recents.push(v.into()), "sdk" => c.sdk = Some(v.into()), "jdk" => c.jdk = Some(v.into()), "light" => c.light = v == "true", "size" => c.size = v.parse::<f32>().unwrap_or(13.0).clamp(9.0, 28.0), _ => {} }
+        }
+        c
+    }
+    pub fn save(&self) {
+        let mut s = format!("light={}\nsize={}\n", self.light, self.size);
+        if let Some(p) = &self.sdk { s += &format!("sdk={}\n", p.display()) }
+        if let Some(p) = &self.jdk { s += &format!("jdk={}\n", p.display()) }
+        for r in self.recents.iter().take(10) { s += &format!("recent={}\n", r.display()) }
+        let p = Self::path();
+        let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(p, s));
+    }
+}
+
+pub enum Dialog {
+    NewProject { name: String, pkg: String, parent: PathBuf, kind: Template, error: String },
+    NewFile { dir: PathBuf, name: String, folder: bool, error: String },
+    Rename { path: PathBuf, name: String, error: String },
+    Delete(PathBuf),
+    CloseBuffer(usize),
+    Quit,
+    OpenProject(PathBuf),
+    Replace,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Pal { Files, Symbols, Line }
+pub struct Palette { pub mode: Pal, pub query: String, pub sel: usize, pub rows: Vec<(String, String, PathBuf, usize)>, pub fresh: bool }
+
+#[derive(Default)]
+pub struct Find { pub open: bool, pub query: String, pub with: String, pub case: bool, pub focus: bool }
+#[derive(Default)]
+pub struct Search { pub query: String, pub with: String, pub case: bool, pub word: bool, pub regex: bool, pub hits: Vec<Hit>, pub turn: u64, pub busy: bool, pub focus: bool, pub error: String }
+pub struct Log { pub all: VecDeque<logcat::Entry>, pub view: Vec<usize>, pub min: usize, pub text: String, pub mine: bool, pub pids: Vec<u32>, pub follow: bool, pub key: String, pub partial: String }
+
+#[derive(Default)]
+struct Poll { adb: Option<PathBuf>, serial: String, app: String }
+
+pub struct App {
+    pub ctx: egui::Context, pub tx: Sender<Msg>, rx: Receiver<Msg>, ptx: Sender<Event>, poll: Arc<Mutex<Poll>>,
+    pub cfg: Config, pub tools: Tools, pub lib: Library, pub lib_ready: bool,
+    pub project: Option<Project>, pub buffers: Vec<Buffer>, pub active: usize,
+    pub side: Side, pub pane: Option<Pane>, pub module: String, pub variant: String, pub serial: String,
+    pub devices: Vec<Device>, pub avds: Vec<String>, pub packages: Result<Vec<Package>, String>, pub packages_busy: bool, pub sdk_filter: String,
+    pub jobs: HashMap<JobId, (Work, Job)>, next_job: JobId,
+    pub build: Console, pub build_label: String, build_start: Instant, pub problems: Vec<Problem>,
+    pub term: Console, pub term_input: String, pub term_past: Vec<String>, pub sdk_out: Console, pub sdk_input: String,
+    pub log: Log, pub search: Search, pub find: Find, pub palette: Option<Palette>, pub dialog: Option<Dialog>,
+    pub open_dirs: HashSet<PathBuf>, pub dirs: HashMap<PathBuf, Vec<(PathBuf, bool)>>,
+    pub apk: Option<apk::Report>, pub diff: (String, String), pub commit_msg: String, pub commit_pick: HashSet<String>,
+    pub note: Option<(String, bool, Instant)>, last_check: Instant, pub preview: bool, pub preview_size: usize, pub avd_form: (String, String),
+    quitting: bool, back: Vec<(PathBuf, usize)>, title: String,
+}
+
+pub const ACCENT: Color32 = Color32::from_rgb(0xd0, 0x67, 0x3f);
+
+pub fn cmd(k: Key) -> Sc { Sc::new(M::COMMAND, k) }
+pub fn cmd_shift(k: Key) -> Sc { Sc::new(M::COMMAND.plus(M::SHIFT), k) }
+
+impl App {
+    pub fn new(ctx: &egui::Context, open: Option<PathBuf>) -> App {
+        let (tx, rx) = channel();
+        let (ptx, prx) = channel::<Event>();
+        let t = tx.clone();
+        std::thread::spawn(move || for e in prx { if t.send(Msg::Proc(e)).is_err() { break } });
+        let cfg = Config::load();
+        let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
+        let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
+        let mut a = App {
+            ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
+            side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
+            jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
+            term: Console::default(), term_input: String::new(), term_past: vec![], sdk_out: Console::default(), sdk_input: String::new(),
+            log: Log { all: VecDeque::new(), view: vec![], min: 0, text: String::new(), mine: true, pids: vec![], follow: true, key: String::new(), partial: String::new() },
+            search: Search::default(), find: Find::default(), palette: None, dialog: None, open_dirs: HashSet::new(), dirs: HashMap::new(), apk: None, diff: Default::default(), commit_msg: String::new(), commit_pick: HashSet::new(),
+            note: None, last_check: Instant::now(), preview: true, preview_size: 0, avd_form: ("Phone".into(), String::new()), quitting: false, back: vec![], title: String::new(),
+        };
+        a.style();
+        a.start_polling();
+        a.load_library();
+        a.refresh_avds();
+        if let Some(p) = open { a.open_project(p) }
+        a
+    }
+
+    pub fn style(&self) {
+        let dark = !self.cfg.light;
+        self.ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+        let g = |d: u8, l: u8| Color32::from_rgb(if dark { d } else { l }, if dark { d + 2 } else { l }, if dark { d + 3 } else { l - 2 });
+        self.ctx.all_styles_mut(|s| {
+            let v = &mut s.visuals;
+            v.panel_fill = g(0x24, 0xf3);
+            v.window_fill = g(0x2a, 0xfc);
+            v.extreme_bg_color = g(0x1b, 0xfd);
+            v.faint_bg_color = g(0x29, 0xec);
+            v.selection.bg_fill = if dark { Color32::from_rgb(0x5a, 0x37, 0x28) } else { Color32::from_rgb(0xf4, 0xd3, 0xc4) };
+            v.selection.stroke.color = if dark { Color32::from_rgb(0xff, 0xe6, 0xda) } else { Color32::from_rgb(0x5c, 0x22, 0x0b) };
+            v.hyperlink_color = ACCENT;
+            v.widgets.noninteractive.fg_stroke.color = if dark { Color32::from_rgb(0xc9, 0xce, 0xd0) } else { Color32::from_rgb(0x2b, 0x30, 0x33) };
+            v.error_fg_color = if dark { Color32::from_rgb(0xf0, 0x6a, 0x6a) } else { Color32::from_rgb(0xb8, 0x23, 0x23) };
+            v.warn_fg_color = if dark { Color32::from_rgb(0xe3, 0xb3, 0x41) } else { Color32::from_rgb(0x93, 0x62, 0x00) };
+            s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            s.spacing.button_padding = egui::vec2(8.0, 3.0);
+            s.interaction.tooltip_delay = 0.4;
+        });
+    }
+
+    pub fn theme(&self) -> Theme { Theme { dark: self.ctx.global_style().visuals.dark_mode, size: self.cfg.size } }
+    pub fn notify(&mut self, s: impl Into<String>, bad: bool) { self.note = Some((s.into(), bad, Instant::now())) }
+    /// Runs `f` off the UI thread and posts its message.
+    pub fn task(&self, f: impl FnOnce() -> Msg + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || { let _ = tx.send(f()); ctx.request_repaint(); });
+    }
+
+    fn start_polling(&self) {
+        let (tx, ctx, poll) = (self.tx.clone(), self.ctx.clone(), self.poll.clone());
+        std::thread::spawn(move || {
+            let mut last = (vec![], vec![]);
+            loop {
+                let (adb, serial, app) = { let p = poll.lock().unwrap(); (p.adb.clone(), p.serial.clone(), p.app.clone()) };
+                if let Some(adb) = adb {
+                    let d = Cmd::new(&adb, &["devices", "-l"]).output().map(|o| sdk::parse_devices(&o)).unwrap_or_default();
+                    let mut pids: Vec<u32> = vec![];
+                    if !serial.is_empty() && !app.is_empty() && d.iter().any(|x| x.serial == serial && x.state == "device") {
+                        pids = sdk::adb(&adb, &serial, &["shell", "pidof", &app]).output().unwrap_or_default().split_whitespace().filter_map(|p| p.parse().ok()).collect();
+                    }
+                    if (&d, &pids) != (&last.0, &last.1) {
+                        if tx.send(Msg::Devices(d.clone())).is_err() || tx.send(Msg::Pids(app, pids.clone())).is_err() { return }
+                        ctx.request_repaint();
+                        last = (d, pids);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+        });
+    }
+
+    pub fn load_library(&self) {
+        let jar = self.tools.android_jar();
+        self.task(move || Msg::Library(Library::load(jar, &std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).unwrap_or(sdk::home().join(".gradle")))));
+    }
+    pub fn refresh_avds(&self) {
+        if let Some(e) = self.tools.emulator() { self.task(move || Msg::Avds(Cmd::new(e, &["-list-avds"]).output().unwrap_or_default().lines().filter(|l| !l.contains(' ') && !l.is_empty()).map(String::from).collect())) }
+    }
+    pub fn redetect(&mut self) {
+        self.tools = Tools::detect(self.cfg.sdk.clone(), self.cfg.jdk.clone());
+        self.poll.lock().unwrap().adb = self.tools.adb();
+        self.refresh_avds();
+        self.load_library();
+    }
+
+    pub fn open_project(&mut self, root: PathBuf) {
+        if self.buffers.iter().any(Buffer::dirty) { self.dialog = Some(Dialog::OpenProject(root)); return }
+        self.buffers.clear();
+        self.active = 0;
+        self.problems.clear();
+        self.dirs.clear();
+        self.open_dirs = [root.clone(), root.join("app"), root.join("app/src"), root.join("app/src/main")].into();
+        let modules = project::modules(&root);
+        let m = modules.iter().find(|m| m.app).or(modules.first()).cloned();
+        self.module = m.as_ref().map(|m| m.name.clone()).unwrap_or_default();
+        self.variant = m.and_then(|m| m.variants.first().cloned()).unwrap_or("debug".into());
+        self.cfg.recents.retain(|r| r != &root);
+        self.cfg.recents.insert(0, root.clone());
+        self.cfg.save();
+        self.project = Some(Project { root, modules, index: Index::default(), indexing: false, git: None });
+        self.reindex();
+        self.refresh_git();
+    }
+    pub fn reindex(&mut self) {
+        let Some(p) = &mut self.project else { return };
+        p.indexing = true;
+        p.modules = project::modules(&p.root);
+        self.dirs.clear();
+        let root = self.project.as_ref().unwrap().root.clone();
+        self.task(move || { let i = project::index(&root); Msg::Index(root, i) });
+    }
+    pub fn refresh_git(&self) {
+        let Some(p) = &self.project else { return };
+        let root = p.root.clone();
+        self.task(move || {
+            let g = |a: &[&str]| Cmd::new("git", a).cwd(&root).output();
+            let git = g(&["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", "."]).ok().map(|s| Git {
+                branch: g(&["branch", "--show-current"]).unwrap_or_default().trim().into(),
+                files: s.split('\0').filter(|l| l.len() > 3).map(|l| (l[..2].to_string(), l[3..].to_string())).collect(),
+                log: g(&["log", "-20", "--format=%h  %s  (%an, %ar)"]).unwrap_or_default().lines().map(String::from).collect(),
+            });
+            Msg::Git(root, git)
+        });
+    }
+    /// Git prints paths from the repository root, which can sit above the project.
+    pub fn git_cmd(&self, args: &[&str]) -> Cmd {
+        let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+        let top = Cmd::new("git", &["rev-parse", "--show-toplevel"]).cwd(&root).output().map(|s| PathBuf::from(s.trim())).unwrap_or(root);
+        Cmd::new("git", args).cwd(&top)
+    }
+
+    pub fn open_file(&mut self, p: &Path, at: Option<(usize, usize)>) {
+        if let Some(b) = self.buffers.get(self.active) { let here = (b.path.clone(), b.line_col().0); if self.back.last() != Some(&here) { self.back.push(here); if self.back.len() > 100 { self.back.remove(0); } } }
+        let i = match self.buffers.iter().position(|b| b.path == p) {
+            Some(i) => i,
+            None => match Buffer::open(p) {
+                Ok(b) => { self.buffers.push(b); self.buffers.len() - 1 }
+                Err(e) => { self.notify(format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy()), true); return }
+            },
+        };
+        self.active = i;
+        self.buffers[i].goto = Some(at.unwrap_or_else(|| self.buffers[i].line_col()));
+    }
+    fn go_back(&mut self) {
+        if let Some((p, l)) = self.back.pop() { self.open_file(&p, Some((l, 1))); self.back.pop(); }
+    }
+    pub fn save_all(&mut self) -> bool {
+        let (mut wrote, mut ok, mut err) = (false, true, None);
+        for b in &mut self.buffers {
+            let d = b.dirty();
+            match b.save(false) { Ok(true) => wrote |= d, Ok(false) => { ok = false; err = Some(format!("{} changed on disk. Choose which version to keep.", b.name())) } Err(e) => { ok = false; err = Some(e) } }
+        }
+        if let Some(e) = err { self.notify(e, true) }
+        if wrote { self.reindex(); self.refresh_git() }
+        ok
+    }
+    pub fn close_buffer(&mut self, i: usize, force: bool) {
+        if i >= self.buffers.len() { return }
+        if !force && self.buffers[i].dirty() { self.dialog = Some(Dialog::CloseBuffer(i)); return }
+        self.buffers.remove(i);
+        if self.active > i || self.active >= self.buffers.len() { self.active = self.active.saturating_sub(1) }
+    }
+
+    pub fn spawn(&mut self, work: Work, c: Cmd) -> Option<JobId> {
+        let id = self.next_job;
+        self.next_job += 1;
+        let ctx = self.ctx.clone();
+        match c.spawn(id, self.ptx.clone(), move || ctx.request_repaint()) {
+            Ok(j) => { self.jobs.insert(id, (work, j)); Some(id) }
+            Err(e) => { self.notify(e, true); None }
+        }
+    }
+    pub fn building(&self) -> bool { self.jobs.values().any(|(w, _)| matches!(w, Work::Build(_) | Work::Install { .. } | Work::Launch)) }
+    pub fn stop_where(&self, f: impl Fn(&Work) -> bool) { for (w, j) in self.jobs.values() { if f(w) { j.stop() } } }
+
+    pub fn gradle(&mut self, args: &[&str], after: After) {
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
+        if self.building() { self.notify("A build is already running.", true); return }
+        if !self.save_all() { return }
+        if self.tools.jdk.is_none() { self.notify("No JDK found. Gradle needs JDK 17 or newer. Set its folder in the SDK panel.", true); self.pane = Some(Pane::Sdk); return }
+        self.build.clear();
+        self.problems.clear();
+        self.pane = Some(Pane::Build);
+        let c = self.tools.env(project::gradle(&root, args));
+        self.build.line(format!("$ gradle {}", args.join(" ")));
+        self.build_label = format!("Running {}", args.join(" "));
+        self.build_start = Instant::now();
+        self.spawn(Work::Build(after), c);
+    }
+    pub fn current_module(&self) -> Option<Module> { self.project.as_ref()?.modules.iter().find(|m| m.name == self.module).cloned() }
+    /// ":app" and "assemble" become ":app:assembleDebug".
+    pub fn task_name(&self, verb: &str) -> String {
+        let mut v = self.variant.clone();
+        if let Some(f) = v.get_mut(..1) { f.make_ascii_uppercase() }
+        format!("{}:{verb}{v}", if self.module == ":" { "" } else { &self.module })
+    }
+    pub fn build_variant(&mut self, after: After) { let t = self.task_name("assemble"); self.gradle(&[&t], after) }
+    pub fn run_app(&mut self) {
+        let Some(module) = self.current_module() else { return };
+        if !module.app { self.notify(format!("{} is a library. Pick an app module to run.", module.name), true); return }
+        if !self.devices.iter().any(|d| d.serial == self.serial && d.state == "device") {
+            self.notify("No device is ready. Connect a phone with USB debugging on, or start an emulator.", true);
+            self.pane = Some(Pane::Devices);
+            return;
+        }
+        let (variant, serial) = (self.variant.clone(), self.serial.clone());
+        self.build_variant(After::Run { module, variant, serial });
+    }
+    pub fn sdk_job(&mut self, c: Cmd, refresh: bool) {
+        if self.jobs.values().any(|(w, _)| matches!(w, Work::Sdk { .. })) { self.notify("Wait for the current SDK task to finish.", true); return }
+        self.pane = Some(Pane::Sdk);
+        self.sdk_out.line(format!("$ {}", c.line()));
+        let c = self.tools.env(c);
+        self.spawn(Work::Sdk { refresh }, c);
+    }
+    pub fn list_packages(&mut self) {
+        let Some(m) = self.tools.sdkmanager() else { return };
+        self.packages_busy = true;
+        let c = self.tools.env(Cmd::new(m, &["--list"]));
+        self.task(move || Msg::Packages(c.output().map(|o| sdk::parse_packages(&o))));
+    }
+    pub fn analyze(&mut self, p: PathBuf) { self.pane = Some(Pane::Apk); self.task(move || Msg::Apk(apk::analyze(&p))) }
+
+    fn done(&mut self, id: JobId, code: i32) {
+        let Some((work, _)) = self.jobs.remove(&id) else { return };
+        let secs = self.build_start.elapsed().as_secs_f32();
+        match work {
+            Work::Build(after) => {
+                self.refresh_git();
+                if code != 0 {
+                    let n = self.problems.iter().filter(|p| p.error).count();
+                    self.build_label = if n > 0 { format!("Build failed with {n} error{} in {secs:.1}s", if n == 1 { "" } else { "s" }) } else { format!("Build failed in {secs:.1}s") };
+                    if n > 0 { self.pane = Some(Pane::Problems) }
+                    return;
+                }
+                self.build_label = format!("Build finished in {secs:.1}s");
+                match after {
+                    After::Nothing => {}
+                    After::Apk { module, variant } => match project::built_apk(&module, &variant) { Some((p, _)) => self.analyze(p), None => self.notify("Gradle finished but no APK was found for this variant.", true) },
+                    After::Run { module, variant, serial } => {
+                        let (Some((apk, app)), Some(adb)) = (project::built_apk(&module, &variant), self.tools.adb()) else { self.notify("Gradle finished but no APK was found for this variant.", true); return };
+                        self.build.line(format!("$ adb install {}", apk.display()));
+                        self.build_label = format!("Installing on {serial}");
+                        let c = sdk::adb(&adb, &serial, &["install", "-r", "-t", &apk.display().to_string()]);
+                        self.spawn(Work::Install { serial, app, apk }, c);
+                    }
+                }
+            }
+            Work::Install { serial, app, apk } => {
+                if code != 0 {
+                    self.build_label = "Install failed".into();
+                    if self.build.lines.iter().any(|l| l.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")) { self.build.line("The installed copy was signed with another key. Uninstall it from the device first, which also deletes its data.") }
+                    let _ = apk;
+                    return;
+                }
+                let Some(adb) = self.tools.adb() else { return };
+                { let mut p = self.poll.lock().unwrap(); p.serial = serial.clone(); p.app = app.clone(); }
+                self.log.pids.clear();
+                self.start_logcat(&serial);
+                self.build.line(format!("$ launching {app}"));
+                self.build_label = format!("Launching {app}");
+                self.spawn(Work::Launch, sdk::adb(&adb, &serial, &["shell", "monkey", "-p", &app, "-c", "android.intent.category.LAUNCHER", "1"]));
+            }
+            Work::Launch => {
+                let bad = code != 0 || self.build.lines.iter().rev().take(8).any(|l| l.contains("No activities found"));
+                self.build_label = if bad { "The app was installed but has no launcher activity to open".into() } else { format!("App running, {secs:.1}s in total") };
+                if !bad { self.pane = Some(Pane::Logcat) }
+            }
+            Work::Terminal => self.term.line(if code == 0 { String::new() } else { format!("[exit {code}]") }),
+            Work::Sdk { refresh } => {
+                self.sdk_out.line(if code == 0 { "Done.".to_string() } else { format!("Failed with exit code {code}.") });
+                self.redetect();
+                if refresh { self.list_packages() }
+            }
+            Work::Emulator => if code != 0 { self.notify("The emulator stopped with an error. See the Devices panel.", true) },
+            Work::Logcat(_) => {}
+        }
+    }
+    pub fn start_logcat(&mut self, serial: &str) {
+        if self.jobs.values().any(|(w, _)| matches!(w, Work::Logcat(s) if s == serial)) { return }
+        self.stop_where(|w| matches!(w, Work::Logcat(_)));
+        self.log.all.clear();
+        self.log.key.clear();
+        self.log.partial.clear();
+        if let Some(adb) = self.tools.adb() { self.spawn(Work::Logcat(serial.into()), sdk::adb(&adb, serial, &["logcat", "-v", "threadtime", "-T", "500"])); }
+    }
+
+    fn messages(&mut self) {
+        // Bounded, so a noisy device cannot starve the window.
+        for _ in 0..500 {
+            let Ok(m) = self.rx.try_recv() else { return };
+            match m {
+                Msg::Proc(Event::Done(id, c)) => self.done(id, c),
+                Msg::Proc(Event::Out(id, t)) => match self.jobs.get(&id).map(|j| &j.0) {
+                    Some(Work::Build(_) | Work::Install { .. } | Work::Launch) => {
+                        let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+                        for l in self.build.feed(&t) { if let Some(p) = project::problem(&l, &root) && !self.problems.contains(&p) { self.problems.push(p) } }
+                    }
+                    Some(Work::Terminal) => { self.term.feed(&t); }
+                    Some(Work::Sdk { .. } | Work::Emulator) => { self.sdk_out.feed(&t); }
+                    Some(Work::Logcat(s)) if *s == self.serial => {
+                        self.log.partial.push_str(&t);
+                        let end = self.log.partial.rfind('\n').map_or(0, |i| i + 1);
+                        let rest = self.log.partial.split_off(end);
+                        let full = std::mem::replace(&mut self.log.partial, rest);
+                        for e in full.lines().filter_map(|l| logcat::parse(l.trim_end())) {
+                            self.log.all.push_back(e);
+                        }
+                        if self.log.all.len() > 60_000 { self.log.all.drain(..10_000); self.log.key.clear(); }
+                        self.filter_log();
+                    }
+                    _ => {}
+                },
+                Msg::Index(r, i) => if let Some(p) = self.project.as_mut().filter(|p| p.root == r) { p.index = i; p.indexing = false; if let Some(pal) = &mut self.palette { pal.fresh = false } },
+                Msg::Library(l) => { self.lib = l; self.lib_ready = true }
+                Msg::Devices(d) => {
+                    self.devices = d;
+                    if !self.devices.iter().any(|d| d.serial == self.serial) { self.serial = self.devices.iter().find(|d| d.state == "device").map(|d| d.serial.clone()).unwrap_or_default() }
+                    self.poll.lock().unwrap().serial = self.serial.clone();
+                }
+                Msg::Pids(app, p) => if app == self.poll.lock().unwrap().app { for x in p { if !self.log.pids.contains(&x) { self.log.pids.push(x) } } self.log.key.clear() },
+                Msg::Avds(a) => self.avds = a,
+                Msg::Search(t, h) => if t == self.search.turn { self.search.hits = h; self.search.busy = false },
+                Msg::Packages(p) => { self.packages = p; self.packages_busy = false }
+                Msg::Git(r, g) => if let Some(p) = self.project.as_mut().filter(|p| p.root == r) {
+                    if let Some(g) = &g { self.commit_pick.retain(|f| g.files.iter().any(|x| &x.1 == f)) }
+                    p.git = g;
+                },
+                Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
+                Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
+                Msg::Apk(Ok(r)) => self.apk = Some(r),
+                Msg::Apk(Err(e)) => self.notify(e, true),
+            }
+        }
+        self.ctx.request_repaint();
+    }
+    /// Keeps the list of visible rows up to date, adding only new entries when the filter is unchanged.
+    pub fn filter_log(&mut self) {
+        let l = &mut self.log;
+        let key = format!("{}|{}|{}|{:?}", l.min, l.text, l.mine, l.pids);
+        let from = if key == l.key { l.view.last().map_or(0, |i| i + 1) } else { l.view.clear(); 0 };
+        l.key = key;
+        let q = l.text.to_lowercase();
+        for i in from..l.all.len() {
+            let e = &l.all[i];
+            if logcat::rank(e.level) >= l.min && (!l.mine || l.pids.is_empty() || l.pids.contains(&e.pid)) && (q.is_empty() || e.msg.to_lowercase().contains(&q) || e.tag.to_lowercase().contains(&q)) { l.view.push(i) }
+        }
+    }
+
+    pub fn run_search(&mut self) {
+        let s = &mut self.search;
+        s.turn += 1;
+        s.hits.clear();
+        s.error.clear();
+        if s.query.is_empty() { return }
+        let re = match project::search_regex(&s.query, s.case, s.word, s.regex) { Ok(r) => r, Err(e) => { s.error = e; return } };
+        s.busy = true;
+        let (turn, Some(p)) = (s.turn, &self.project) else { return };
+        let files = p.index.files.clone();
+        self.task(move || Msg::Search(turn, project::search(&files, &re, 5000)));
+    }
+    pub fn find_in_files(&mut self, q: Option<String>, word: bool) {
+        self.pane = Some(Pane::Search);
+        self.search.focus = true;
+        if let Some(q) = q.filter(|q| !q.is_empty() && !q.contains('\n')) { self.search.query = q; self.search.word = word; self.search.regex = false; self.search.case = word; self.save_all(); self.run_search() }
+    }
+    fn goto_definition(&mut self) {
+        let (Some(b), Some(p)) = (self.buffers.get(self.active), &self.project) else { return };
+        let w = b.word().to_string();
+        if w.is_empty() { return }
+        let mut hits: Vec<&Symbol> = p.index.symbols.iter().filter(|s| s.name == w).collect();
+        // Overloads and qualified resources: prefer the folder the reference names.
+        if hits.len() > 1 { let k: Vec<&Symbol> = hits.iter().copied().filter(|s| s.container.starts_with("R.") && b.text.contains(&format!("{}.{w}", s.container))).collect(); if !k.is_empty() { hits = k } }
+        match hits.len() {
+            0 => self.notify(format!("No declaration of {w} in this project."), true),
+            1 => { let (f, l) = (hits[0].file.clone(), hits[0].line); self.open_file(&f, Some((l, 1))) }
+            _ => { let mut pal = Palette { mode: Pal::Symbols, query: w, sel: 0, rows: vec![], fresh: false }; pal.sel = 0; self.palette = Some(pal) }
+        }
+    }
+    pub fn palette(&mut self, mode: Pal) { self.palette = Some(Palette { mode, query: String::new(), sel: 0, rows: vec![], fresh: false }) }
+    pub fn pick_folder(&mut self) { if let Some(d) = rfd::FileDialog::new().set_title("Open an Android project").pick_folder() { self.open_project(d) } }
+    pub fn new_project(&mut self) { self.dialog = Some(Dialog::NewProject { name: "My App".into(), pkg: "com.example.myapp".into(), parent: sdk::home().join("AndroidStudioProjects"), kind: Template::Compose, error: String::new() }) }
+
+    fn shortcuts(&mut self) {
+        let ctx = self.ctx.clone();
+        let hit = |s: Sc| ctx.input_mut(|i| i.consume_shortcut(&s));
+        if self.project.is_none() { if hit(cmd(Key::O)) { self.pick_folder() } return }
+        // Longer chords go first: a plain Cmd+O check also accepts Cmd+Shift+O.
+        if hit(cmd_shift(Key::F)) { let s = self.buffers.get(self.active).map(|b| b.selection().to_string()); self.find_in_files(s, false) }
+        if hit(cmd_shift(Key::O)) || hit(cmd(Key::P)) { self.palette(Pal::Files) }
+        if hit(cmd(Key::O)) { self.pick_folder() }
+        if hit(cmd(Key::T)) { self.palette(Pal::Symbols) }
+        if hit(cmd(Key::L)) { self.palette(Pal::Line) }
+        if hit(cmd(Key::S)) { self.save_all(); }
+        if hit(cmd(Key::W)) { self.close_buffer(self.active, false) }
+        if hit(cmd(Key::F)) { let s = self.buffers.get(self.active).map(|b| b.selection().to_string()).filter(|s| !s.is_empty() && !s.contains('\n')); if let Some(s) = s { self.find.query = s } self.find.open = true; self.find.focus = true }
+        if hit(cmd(Key::B)) { self.goto_definition() }
+        if hit(cmd(Key::R)) { self.run_app() }
+        if hit(cmd(Key::F9)) { self.build_variant(After::Nothing) }
+        if hit(cmd(Key::OpenBracket)) { self.go_back() }
+        if hit(Sc::new(M::ALT, Key::F7)) { let w = self.buffers.get(self.active).map(|b| b.word().to_string()); self.find_in_files(w, true) }
+        if hit(Sc::new(M::ALT, Key::Enter)) { self.import_word() }
+    }
+    fn import_word(&mut self) {
+        if let Some(b) = self.buffers.get_mut(self.active) { let w = b.word().to_string(); if !b.offer_imports(&self.lib) { self.notify(if self.lib_ready { format!("Nothing to import for {w}.") } else { "Still reading the SDK. Try again in a moment.".into() }, true) } }
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        let sc = |s: Sc| self.ctx.format_shortcut(&s).replace("OpenBracket", "[");
+        let item = |ui: &mut egui::Ui, t: &str, s: Option<Sc>| { let mut b = egui::Button::new(t); if let Some(s) = s { b = b.shortcut_text(sc(s)) } ui.add(b).clicked() };
+        let has = self.project.is_some();
+        let mut act: Option<Box<dyn FnOnce(&mut App)>> = None;
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                ui.set_min_width(220.0);
+                if item(ui, "New project…", None) { act = Some(Box::new(App::new_project)) }
+                if item(ui, "Open…", Some(cmd(Key::O))) { act = Some(Box::new(App::pick_folder)) }
+                ui.menu_button("Recent", |ui| for r in &self.cfg.recents { let r = r.clone(); if ui.button(r.display().to_string()).clicked() { act = Some(Box::new(move |a| a.open_project(r))) } });
+                ui.separator();
+                if item(ui, "Save all", Some(cmd(Key::S))) { act = Some(Box::new(|a| { a.save_all(); })) }
+                if item(ui, "Close file", Some(cmd(Key::W))) { act = Some(Box::new(|a| a.close_buffer(a.active, false))) }
+            });
+            ui.add_enabled_ui(has, |ui| ui.menu_button("Edit", |ui| {
+                ui.set_min_width(240.0);
+                if item(ui, "Find", Some(cmd(Key::F))) { act = Some(Box::new(|a| { a.find.open = true; a.find.focus = true })) }
+                if item(ui, "Find in files", Some(cmd_shift(Key::F))) { act = Some(Box::new(|a| a.find_in_files(None, false))) }
+                if item(ui, "Toggle comment", Some(cmd(Key::Slash))) { act = Some(Box::new(|a| { let c = a.ctx.clone(); if let Some(b) = a.buffers.get_mut(a.active) { b.toggle_comment(&c) } })) }
+                if item(ui, "Duplicate line", Some(cmd(Key::D))) { act = Some(Box::new(|a| { let c = a.ctx.clone(); if let Some(b) = a.buffers.get_mut(a.active) { b.duplicate_line(&c) } })) }
+                if item(ui, "Import name at cursor", Some(Sc::new(M::ALT, Key::Enter))) { act = Some(Box::new(App::import_word)) }
+            }));
+            ui.add_enabled_ui(has, |ui| ui.menu_button("Go", |ui| {
+                ui.set_min_width(220.0);
+                if item(ui, "File", Some(cmd_shift(Key::O))) { act = Some(Box::new(|a| a.palette(Pal::Files))) }
+                if item(ui, "Symbol", Some(cmd(Key::T))) { act = Some(Box::new(|a| a.palette(Pal::Symbols))) }
+                if item(ui, "Line", Some(cmd(Key::L))) { act = Some(Box::new(|a| a.palette(Pal::Line))) }
+                ui.separator();
+                if item(ui, "Declaration", Some(cmd(Key::B))) { act = Some(Box::new(App::goto_definition)) }
+                if item(ui, "Usages", Some(Sc::new(M::ALT, Key::F7))) { act = Some(Box::new(|a| { let w = a.buffers.get(a.active).map(|b| b.word().to_string()); a.find_in_files(w, true) })) }
+                if item(ui, "Back", Some(cmd(Key::OpenBracket))) { act = Some(Box::new(App::go_back)) }
+            }));
+            ui.add_enabled_ui(has, |ui| ui.menu_button("Build", |ui| {
+                ui.set_min_width(240.0);
+                if item(ui, "Build APK", Some(cmd(Key::F9))) { act = Some(Box::new(|a| a.build_variant(After::Nothing))) }
+                if item(ui, "Build app bundle", None) { act = Some(Box::new(|a| { let t = a.task_name("bundle"); a.gradle(&[&t], After::Nothing) })) }
+                if item(ui, "Build and analyze APK", None) { act = Some(Box::new(|a| if let Some(module) = a.current_module() { let variant = a.variant.clone(); a.build_variant(After::Apk { module, variant }) })) }
+                ui.separator();
+                if item(ui, "Run unit tests", None) { act = Some(Box::new(|a| { let t = format!("{}UnitTest", a.task_name("test")); a.gradle(&[&t], After::Nothing) })) }
+                if item(ui, "Run lint", None) { act = Some(Box::new(|a| { let t = a.task_name("lint"); a.gradle(&[&t], After::Nothing) })) }
+                if item(ui, "Show dependencies", None) { act = Some(Box::new(|a| { let (t, c) = (format!("{}:dependencies", a.module.trim_end_matches(':')), format!("{}CompileClasspath", a.variant)); a.gradle(&[&t, "--configuration", &c], After::Nothing) })) }
+                if item(ui, "Clean", None) { act = Some(Box::new(|a| a.gradle(&["clean"], After::Nothing))) }
+            }));
+            ui.menu_button("Tools", |ui| {
+                if item(ui, "Devices", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Devices))) }
+                if item(ui, "SDK packages", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Sdk))) }
+                if item(ui, "Analyze an APK…", None) { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("APK", &["apk"]).pick_file() { a.analyze(f) })) }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.checkbox(&mut self.preview, "Layout preview").clicked() { ui.close() }
+                if ui.checkbox(&mut self.cfg.light, "Light theme").changed() { act = Some(Box::new(|a| { a.style(); a.cfg.save() })) }
+                ui.horizontal(|ui| { ui.label("Text size"); if ui.add(egui::DragValue::new(&mut self.cfg.size).range(9.0..=28.0).speed(0.1)).changed() { act = Some(Box::new(|a| a.cfg.save())) } });
+            });
+        });
+        if let Some(f) = act { f(self) }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let Some(p) = &self.project else { return };
+        let (mods, name, branch) = (p.modules.clone(), p.root.file_name().unwrap_or_default().to_string_lossy().to_string(), p.git.as_ref().map(|g| g.branch.clone()).filter(|b| !b.is_empty()));
+        let busy = self.building();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).strong());
+            if let Some(b) = branch { ui.weak(b); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let stop = ui.add_enabled(busy, egui::Button::new("Stop"));
+                if stop.clicked() { self.stop_where(|w| matches!(w, Work::Build(_) | Work::Install { .. } | Work::Launch)) }
+                if ui.add_enabled(!busy, egui::Button::new("Build")).on_hover_text(self.ctx.format_shortcut(&cmd(Key::F9))).clicked() { self.build_variant(After::Nothing) }
+                let run = egui::Button::new(RichText::new("Run").color(Color32::WHITE).strong()).fill(Color32::from_rgb(0xa8, 0x4a, 0x26));
+                if ui.add_enabled(!busy, run).on_hover_text(self.ctx.format_shortcut(&cmd(Key::R))).clicked() { self.run_app() }
+                ui.add_space(8.0);
+                let label = |d: &Device| if d.model.is_empty() { d.serial.clone() } else { d.model.clone() };
+                let cur = self.devices.iter().find(|d| d.serial == self.serial).map_or("No device".into(), label);
+                egui::ComboBox::from_id_salt("device").selected_text(cur).width(150.0).show_ui(ui, |ui| {
+                    for d in &self.devices { let t = if d.state == "device" { label(d) } else { format!("{} ({})", label(d), d.state) }; if ui.selectable_label(d.serial == self.serial, t).clicked() { self.serial = d.serial.clone(); self.poll.lock().unwrap().serial = d.serial.clone(); } }
+                    if ui.selectable_label(false, "Manage devices").clicked() { self.pane = Some(Pane::Devices) }
+                });
+                let vs = mods.iter().find(|m| m.name == self.module).map(|m| m.variants.clone()).unwrap_or_default();
+                egui::ComboBox::from_id_salt("variant").selected_text(&self.variant).show_ui(ui, |ui| for v in vs { ui.selectable_value(&mut self.variant, v.clone(), v); });
+                egui::ComboBox::from_id_salt("module").selected_text(&self.module).show_ui(ui, |ui| for m in &mods { if ui.selectable_label(m.name == self.module, &m.name).clicked() { self.module = m.name.clone(); if !m.variants.contains(&self.variant) { self.variant = m.variants[0].clone() } } });
+            });
+        });
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
+            for (p, n) in panes {
+                let on = self.pane == Some(p);
+                let n = if p == Pane::Problems && !self.problems.is_empty() { format!("{n} {}", self.problems.len()) } else { n.to_string() };
+                if ui.selectable_label(on, n).clicked() { self.pane = if on { None } else { Some(p) } }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(b) = self.buffers.get(self.active) { let (l, c) = b.line_col(); ui.weak(format!("{l}:{c}")); }
+                if self.project.as_ref().is_some_and(|p| p.indexing) { ui.weak("Indexing"); }
+                if self.building() { ui.spinner(); }
+                let bad = self.build_label.contains("failed");
+                let mut t = RichText::new(&self.build_label);
+                if bad { t = t.color(ui.visuals().error_fg_color) }
+                ui.label(t);
+            });
+        });
+    }
+
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(ui.available_height() * 0.16);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(460.0);
+            ui.label(RichText::new("FerroStudio").size(30.0).strong());
+            ui.weak("Open an Android project, or start a new one.");
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.add_space(130.0);
+                if ui.add(egui::Button::new(RichText::new("New project").color(Color32::WHITE)).fill(Color32::from_rgb(0xa8, 0x4a, 0x26))).clicked() { self.new_project() }
+                if ui.button("Open…").clicked() { self.pick_folder() }
+                if ui.button("SDK setup").clicked() { self.pane = Some(Pane::Sdk) }
+            });
+            ui.add_space(20.0);
+            for r in self.cfg.recents.clone() {
+                if ui.add(egui::Button::new((RichText::new(r.file_name().unwrap_or_default().to_string_lossy()).strong(), RichText::new(r.display().to_string()).weak())).frame(false)).clicked() {
+                    if r.is_dir() { self.open_project(r) } else { self.notify("That folder no longer exists.", true); self.cfg.recents.retain(|x| x != &r); self.cfg.save() }
+                }
+            }
+            if self.tools.sdk.is_none() { ui.add_space(12.0); ui.colored_label(ui.visuals().warn_fg_color, "No Android SDK found. Choose SDK setup to install one or set its folder."); }
+        });
+    }
+
+    fn center(&mut self, ui: &mut egui::Ui) {
+        if self.project.is_none() { self.welcome(ui); return }
+        if self.buffers.is_empty() {
+            ui.add_space(ui.available_height() * 0.3);
+            ui.vertical_centered(|ui| { ui.weak(format!("Open a file from the tree, or press {} to find one.", self.ctx.format_shortcut(&cmd_shift(Key::O)))); });
+            return;
+        }
+        self.active = self.active.min(self.buffers.len() - 1);
+        let mut close = None;
+        egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| ui.horizontal(|ui| {
+            for (i, b) in self.buffers.iter().enumerate() {
+                let t = if b.dirty() { format!("{} •", b.name()) } else { b.name() };
+                let r = ui.selectable_label(i == self.active, t).on_hover_text(b.path.display().to_string());
+                if r.clicked() { self.active = i }
+                if r.middle_clicked() || ui.add(egui::Button::new(RichText::new("×").weak()).frame(false)).clicked() { close = Some(i) }
+                ui.add_space(4.0);
+            }
+        }));
+        if let Some(i) = close { self.close_buffer(i, false); if self.buffers.is_empty() { return } }
+        if self.find.open { self.find_bar(ui) }
+        let th = self.theme();
+        let b = &mut self.buffers[self.active];
+        if b.conflict {
+            ui.horizontal(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, "This file changed on disk.");
+                if ui.button("Load the disk version").clicked() { b.reload() }
+                if ui.button("Keep mine and overwrite").clicked() { if let Err(e) = b.save(true) { self.note = Some((e, true, Instant::now())) } }
+            });
+        }
+        let is_layout = self.preview && b.path.parent().and_then(|p| p.file_name()).is_some_and(|d| d.to_string_lossy().starts_with("layout")) && b.path.extension().is_some_and(|e| e == "xml");
+        let empty = Index::default();
+        let ix = self.project.as_ref().map_or(&empty, |p| &p.index);
+        if is_layout {
+            egui::Panel::right("preview").resizable(true).default_size(320.0).show(ui, |ui| {
+                const SIZES: [(&str, f32, f32); 4] = [("Phone", 411.0, 891.0), ("Small phone", 360.0, 640.0), ("Phone, landscape", 891.0, 411.0), ("Tablet", 1280.0, 800.0)];
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("screen").selected_text(SIZES[self.preview_size].0).show_ui(ui, |ui| for (i, s) in SIZES.iter().enumerate() { ui.selectable_value(&mut self.preview_size, i, s.0); });
+                    ui.weak("Approximate");
+                });
+                match layout::parse(&b.text) {
+                    Ok(v) => { let s = SIZES[self.preview_size]; let line = b.line_col().0; if let Some(l) = layout::show(ui, &v, &ix.resources, egui::vec2(s.1, s.2), line) { b.goto = Some((l, 1)) } }
+                    Err(e) => { ui.colored_label(ui.visuals().warn_fg_color, format!("Preview is waiting for valid XML: {e}")); }
+                }
+            });
+        }
+        let probs: Vec<Problem> = self.problems.iter().filter(|p| p.file == b.path).cloned().collect();
+        egui::CentralPanel::no_frame().show(ui, |ui| b.show(ui, &th, ix, &self.lib, &probs));
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = self.ctx.clone();
+        let Some(b) = self.buffers.get_mut(self.active) else { return };
+        let f = &mut self.find;
+        let (mut step, mut one, mut all) = (0i32, false, false);
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Find").desired_width(220.0));
+            if f.focus { r.request_focus(); f.focus = false }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 }; f.focus = true }
+            if ui.input(|i| i.key_pressed(Key::Escape)) { f.open = false }
+            ui.checkbox(&mut f.case, "Match case");
+            if ui.button("Previous").clicked() { step = -1 }
+            if ui.button("Next").clicked() { step = 1 }
+            ui.add(egui::TextEdit::singleline(&mut f.with).hint_text("Replace with").desired_width(160.0));
+            one = ui.button("Replace").clicked();
+            all = ui.button("Replace all").clicked();
+            if ui.button("×").clicked() { f.open = false }
+            if !f.query.is_empty() { let n = project::search_regex(&f.query, f.case, false, false).map_or(0, |r| r.find_iter(&b.text).count()); ui.weak(match n { 0 => "No matches".into(), 1 => "1 match".into(), n => format!("{n} matches") }); }
+        });
+        if f.query.is_empty() { return }
+        let Ok(re) = project::search_regex(&f.query, f.case, false, false) else { return };
+        if all { b.text = re.replace_all(&b.text, regex::NoExpand(&f.with)).to_string() }
+        if one {
+            if re.find(b.selection()).is_some_and(|m| m.range() == (0..b.selection().len())) {
+                let end = b.text.char_indices().nth(b.cursor).map_or(b.text.len(), |x| x.0);
+                let start = end - b.selection().len();
+                let (a, z) = (b.text[..start].chars().count(), b.text[..end].chars().count());
+                let with = f.with.clone();
+                b.replace(&ctx, a, z, &with);
+            }
+            step = 1;
+        }
+        if step != 0 {
+            let at = b.text.char_indices().nth(b.cursor).map_or(b.text.len(), |x| x.0);
+            let m: Vec<_> = re.find_iter(&b.text).map(|m| m.range()).collect();
+            let next = if step > 0 { m.iter().find(|r| r.start >= at).or(m.first()) } else { m.iter().rev().find(|r| r.end < at).or(m.last()) };
+            if let Some(r) = next.cloned() { b.select(&ctx, r); f.focus = false }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        self.messages();
+        if self.last_check.elapsed() > Duration::from_secs(2) {
+            self.last_check = Instant::now();
+            for b in &mut self.buffers { b.check_disk() }
+        }
+        // A slow heartbeat, so outside edits show up while the window is idle.
+        self.ctx.request_repaint_after(Duration::from_millis(2100));
+        if ui.input(|i| i.viewport().close_requested()) && !self.quitting && self.buffers.iter().any(Buffer::dirty) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::Quit);
+        }
+        let title = self.project.as_ref().map_or("FerroStudio".into(), |p| format!("{} - FerroStudio", p.root.file_name().unwrap_or_default().to_string_lossy()));
+        if title != self.title { self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone())); self.title = title }
+        if self.dialog.is_none() && self.palette.is_none() { self.shortcuts() }
+        egui::Panel::top("top").show(ui, |ui| { self.menu(ui); self.toolbar(ui); ui.add_space(2.0); });
+        egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
+        if let Some(p) = self.pane { egui::Panel::bottom("pane").resizable(true).default_size(230.0).min_size(90.0).show(ui, |ui| self.pane(ui, p)); }
+        if self.project.is_some() { egui::Panel::left("side").resizable(true).default_size(260.0).show(ui, |ui| self.sidebar(ui)); }
+        egui::CentralPanel::default().show(ui, |ui| self.center(ui));
+        self.show_palette();
+        self.show_dialog();
+        if let Some((t, bad, at)) = &self.note {
+            let left = Duration::from_secs(if *bad { 8 } else { 4 }).saturating_sub(at.elapsed());
+            if left.is_zero() { self.note = None } else {
+                self.ctx.request_repaint_after(left);
+                egui::Area::new(egui::Id::unique("note")).anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -38.0]).order(egui::Order::Foreground).show(&self.ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    if *bad { ui.colored_label(ui.visuals().error_fg_color, t) } else { ui.label(t) }
+                }));
+            }
+        }
+    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { for (_, j) in self.jobs.values() { j.stop() } }
+}
+
+impl App {
+    pub fn quit(&mut self) { self.quitting = true; self.ctx.send_viewport_cmd(egui::ViewportCommand::Close) }
+}

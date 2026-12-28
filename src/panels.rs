@@ -1,0 +1,589 @@
+//! Side bar, tool panes, palette and dialogs.
+use crate::app::*;
+use crate::proc::{Cmd, Console};
+use crate::project::{self, fuzzy};
+use crate::syntax::Lang;
+use crate::templates::{self, Template};
+use crate::{apk, logcat, sdk};
+use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, vec2};
+use std::path::{Path, PathBuf};
+
+fn rel(p: &Path, root: &Path) -> String { p.strip_prefix(root).unwrap_or(p).display().to_string() }
+
+fn console(ui: &mut egui::Ui, c: &Console, id: &str) {
+    let h = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, h, c.lines.len(), |ui, r| {
+        for l in &c.lines[r] {
+            let mut t = RichText::new(l).monospace();
+            if l.starts_with("e: ") || l.contains("error:") || l.contains("FAILED") || l.starts_with("FAILURE") { t = t.color(ui.visuals().error_fg_color) }
+            else if l.starts_with("w: ") || l.contains("warning:") { t = t.color(ui.visuals().warn_fg_color) }
+            else if l.starts_with("$ ") { t = t.strong() }
+            ui.add(egui::Label::new(t).wrap_mode(egui::TextWrapMode::Extend));
+        }
+    });
+}
+
+impl App {
+    pub fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (s, n) in [(Side::Files, "Files"), (Side::Structure, "Structure"), (Side::Git, "Git")] { ui.selectable_value(&mut self.side, s, n); }
+        });
+        ui.separator();
+        match self.side {
+            Side::Files => { let root = self.project.as_ref().unwrap().root.clone(); egui::ScrollArea::both().id_salt("tree").auto_shrink([false, false]).show(ui, |ui| self.tree(ui, &root, 0)); }
+            Side::Structure => self.structure(ui),
+            Side::Git => self.git_side(ui),
+        }
+    }
+
+    fn tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize) {
+        if !self.dirs.contains_key(dir) {
+            let mut v: Vec<(PathBuf, bool)> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.path(), e.path().is_dir())).filter(|(p, _)| p.file_name().is_some_and(|n| n != ".git" && n != ".DS_Store" && n != ".gradle" && n != ".kotlin" && n != ".idea")).collect();
+            v.sort_by_key(|(p, d)| (!d, p.file_name().unwrap_or_default().to_string_lossy().to_lowercase()));
+            self.dirs.insert(dir.into(), v);
+        }
+        let mut rows = self.dirs[dir].clone();
+        if depth == 0 { rows.insert(0, (dir.into(), true)) }
+        for (i, (p, is_dir)) in rows.into_iter().enumerate() {
+            let root_row = depth == 0 && i == 0;
+            let mut name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            // com/example/app reads better on one row.
+            let mut end = p.clone();
+            let in_source = self.project.as_ref().and_then(|p| dir.strip_prefix(&p.root).ok()).is_some_and(|r| r.components().any(|c| c.as_os_str() == "java" || c.as_os_str() == "kotlin"));
+            if is_dir && !root_row && in_source {
+                while let Ok(mut d) = std::fs::read_dir(&end) {
+                    let (Some(Ok(only)), None) = (d.next(), d.next()) else { break };
+                    if !only.path().is_dir() { break }
+                    end = only.path();
+                    name = format!("{name}.{}", end.file_name().unwrap_or_default().to_string_lossy());
+                }
+            }
+            let open = is_dir && self.open_dirs.contains(&end);
+            let sel = self.buffers.get(self.active).is_some_and(|b| b.path == p);
+            let indent = if root_row { 0 } else { depth + 1 } as f32 * 12.0;
+            let g = ui.painter().layout_no_wrap(name, FontId::proportional(13.0), ui.visuals().text_color());
+            let (rect, resp) = ui.allocate_exact_size(vec2((indent + g.size().x + 26.0).max(ui.available_width()), 20.0), egui::Sense::click());
+            if sel || resp.hovered() { ui.painter().rect_filled(rect, 3, if sel { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.weak_bg_fill }); }
+            let x = rect.left() + indent;
+            if is_dir { 
+                let c = egui::pos2(x + 8.0, rect.center().y);
+                let pts = if open { [vec2(-4.0, -2.0), vec2(4.0, -2.0), vec2(0.0, 3.0)] } else { [vec2(-2.0, -4.0), vec2(3.0, 0.0), vec2(-2.0, 4.0)] };
+                ui.painter().add(egui::Shape::convex_polygon(pts.map(|p| c + p).to_vec(), ui.visuals().weak_text_color(), egui::Stroke::NONE));
+             }
+            else {
+                let c = match Lang::of(&p) { Lang::Kotlin => Color32::from_rgb(0xa8, 0x7b, 0xe0), Lang::Java => Color32::from_rgb(0x5b, 0x9b, 0xd5), Lang::Xml => Color32::from_rgb(0xd0, 0x67, 0x3f), _ => Color32::from_gray(0x80) };
+                ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), vec2(5.0, 9.0)), 1, c);
+            }
+            ui.painter().galley(egui::pos2(x + 18.0, rect.center().y - g.size().y / 2.0), g, Color32::WHITE);
+            if resp.clicked() {
+                if is_dir { if !self.open_dirs.remove(&end) { self.open_dirs.insert(end.clone()); } } else { self.open_file(&p, None) }
+            }
+            resp.context_menu(|ui| {
+                let into = if is_dir { end.clone() } else { p.parent().unwrap().to_path_buf() };
+                if ui.button("New file…").clicked() { self.dialog = Some(Dialog::NewFile { dir: into.clone(), name: String::new(), folder: false, error: String::new() }) }
+                if ui.button("New folder…").clicked() { self.dialog = Some(Dialog::NewFile { dir: into, name: String::new(), folder: true, error: String::new() }) }
+                if ui.button("Copy path").clicked() { self.ctx.copy_text(p.display().to_string()) }
+                if p.extension().is_some_and(|e| e == "apk") && ui.button("Analyze APK").clicked() { self.analyze(p.clone()) }
+                if !root_row {
+                    ui.separator();
+                    if ui.button("Rename…").clicked() { self.dialog = Some(Dialog::Rename { path: p.clone(), name: p.file_name().unwrap_or_default().to_string_lossy().into(), error: String::new() }) }
+                    if ui.button("Delete…").clicked() { self.dialog = Some(Dialog::Delete(p.clone())) }
+                }
+            });
+            if root_row && !open { return }
+            if open && !root_row { self.tree(ui, &end, depth + 1) }
+        }
+    }
+
+    fn structure(&mut self, ui: &mut egui::Ui) {
+        let (Some(b), Some(p)) = (self.buffers.get(self.active), &self.project) else { ui.weak("Open a file to see its structure."); return };
+        let path = b.path.clone();
+        let mut go = None;
+        egui::ScrollArea::both().id_salt("structure").auto_shrink([false, false]).show(ui, |ui| for s in p.index.symbols.iter().filter(|s| s.file == path) {
+            let pad = if s.container.is_empty() || s.container.starts_with("R.") { "" } else { "    " };
+            ui.horizontal(|ui| { ui.label(pad); ui.weak(s.kind); if ui.add(egui::Button::new(&s.name).frame(false)).clicked() { go = Some(s.line) } });
+        });
+        if let Some(l) = go { self.open_file(&path, Some((l, 1))) }
+    }
+
+    fn git_side(&mut self, ui: &mut egui::Ui) {
+        let Some(g) = self.project.as_ref().and_then(|p| p.git.clone()) else {
+            ui.weak("This project is not in a Git repository.");
+            if ui.button("Create repository").clicked() {
+                let c = Cmd::new("git", &["init"]).cwd(&self.project.as_ref().unwrap().root);
+                self.task(move || match c.output() { Ok(_) => Msg::Note("Repository created.".into(), false), Err(e) => Msg::Note(e, true) });
+            }
+            return;
+        };
+        ui.horizontal(|ui| {
+            if ui.button("Refresh").clicked() { self.refresh_git() }
+            if ui.button("Pull").clicked() { let c = self.git_cmd(&["pull", "--ff-only"]); self.term_run(c) }
+            if ui.button("Push").clicked() { let c = self.git_cmd(&["push"]); self.term_run(c) }
+        });
+        ui.add(egui::TextEdit::multiline(&mut self.commit_msg).hint_text("Commit message").desired_rows(2).desired_width(f32::INFINITY));
+        let ready = !self.commit_pick.is_empty() && !self.commit_msg.trim().is_empty();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(ready, egui::Button::new(format!("Commit {} of {}", self.commit_pick.len(), g.files.len()))).on_disabled_hover_text("Tick some files and write a message.").clicked() && self.save_all() {
+                let mut files: Vec<&str> = self.commit_pick.iter().map(String::as_str).collect();
+                files.sort();
+                let msg = self.commit_msg.clone();
+                let add = self.git_cmd(&[&["add", "-A", "--"], &files[..]].concat());
+                let com = self.git_cmd(&[&["commit", "-m", &msg, "--"], &files[..]].concat());
+                self.commit_msg.clear();
+                self.task(move || match add.output().and_then(|_| com.output()) { Ok(o) => Msg::Note(o.lines().next().unwrap_or("Committed.").into(), false), Err(e) => Msg::Note(format!("Commit failed: {}", e.trim()), true) });
+            }
+            if ui.button("All").clicked() { self.commit_pick = g.files.iter().map(|f| f.1.clone()).collect() }
+            if ui.button("None").clicked() { self.commit_pick.clear() }
+        });
+        egui::ScrollArea::both().id_salt("git").auto_shrink([false, false]).show(ui, |ui| {
+            if g.files.is_empty() { ui.weak("No changes."); }
+            for (st, f) in &g.files {
+                ui.horizontal(|ui| {
+                    let mut on = self.commit_pick.contains(f);
+                    if ui.checkbox(&mut on, "").changed() { if on { self.commit_pick.insert(f.clone()); } else { self.commit_pick.remove(f); } }
+                    let (t, c) = match st.trim() { "??" | "A" => ("new", Color32::from_rgb(0x7d, 0xa8, 0x5c)), "D" => ("deleted", ui.visuals().error_fg_color), "UU" => ("conflict", ui.visuals().error_fg_color), _ => ("changed", ui.visuals().warn_fg_color) };
+                    ui.label(RichText::new(t).color(c).small());
+                    let short = f.rsplit('/').next().unwrap_or(f);
+                    if ui.add(egui::Button::new(short).frame(false)).on_hover_text(f).clicked() {
+                        let c = if st == "??" { self.git_cmd(&["diff", "--no-index", "--", "/dev/null", f]) } else { self.git_cmd(&["diff", "HEAD", "--", f]) };
+                        let f = f.clone();
+                        // --no-index exits with 1 when files differ, so both results carry the diff.
+                        self.task(move || Msg::Diff(f, c.output().unwrap_or_else(|e| e)));
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            for l in &g.log { ui.weak(l); }
+        });
+    }
+    fn term_run(&mut self, c: Cmd) { self.pane = Some(Pane::Terminal); self.term.line(format!("$ {}", c.line())); self.spawn(Work::Terminal, c); }
+
+    pub fn pane(&mut self, ui: &mut egui::Ui, p: Pane) {
+        // Panels shrink to their content, so claim the height the person chose.
+        ui.set_min_height(ui.available_height());
+        ui.add_space(3.0);
+        match p {
+            Pane::Build => {
+                ui.horizontal(|ui| { ui.strong("Build"); ui.label(&self.build_label); if ui.small_button("Copy").clicked() { self.ctx.copy_text(self.build.lines.join("\n")) } });
+                console(ui, &self.build, "build");
+            }
+            Pane::Problems => self.problems_pane(ui),
+            Pane::Logcat => self.logcat_pane(ui),
+            Pane::Terminal => self.terminal_pane(ui),
+            Pane::Devices => self.devices_pane(ui),
+            Pane::Sdk => self.sdk_pane(ui),
+            Pane::Search => self.search_pane(ui),
+            Pane::Apk => self.apk_pane(ui),
+            Pane::Diff => {
+                ui.strong(&self.diff.0);
+                let lines: Vec<&str> = self.diff.1.lines().collect();
+                let h = ui.text_style_height(&egui::TextStyle::Monospace);
+                egui::ScrollArea::both().id_salt("diff").auto_shrink([false, false]).show_rows(ui, h, lines.len(), |ui, r| for l in &lines[r] {
+                    let c = match l.as_bytes().first() { Some(b'+') => Color32::from_rgb(0x7d, 0xa8, 0x5c), Some(b'-') => ui.visuals().error_fg_color, Some(b'@') => ACCENT, _ => ui.visuals().text_color() };
+                    ui.add(egui::Label::new(RichText::new(*l).monospace().color(c)).wrap_mode(egui::TextWrapMode::Extend));
+                });
+            }
+        }
+    }
+
+    fn problems_pane(&mut self, ui: &mut egui::Ui) {
+        let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+        if self.problems.is_empty() { ui.weak("No problems from the last build."); return }
+        let mut go = None;
+        egui::ScrollArea::both().id_salt("problems").auto_shrink([false, false]).show(ui, |ui| for p in &self.problems {
+            let c = if p.error { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
+            let r = ui.horizontal(|ui| {
+                ui.label(RichText::new(if p.error { "Error" } else { "Warning" }).color(c));
+                let r = ui.link(format!("{}:{}", rel(&p.file, &root), p.line));
+                ui.label(&p.msg);
+                r
+            }).inner;
+            if r.clicked() { go = Some((p.file.clone(), p.line, p.col)) }
+        });
+        if let Some((f, l, c)) = go { self.open_file(&f, Some((l, c))) }
+    }
+
+    fn logcat_pane(&mut self, ui: &mut egui::Ui) {
+        let on = self.jobs.values().any(|(w, _)| matches!(w, Work::Logcat(s) if *s == self.serial));
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            if on { if ui.button("Pause").clicked() { self.stop_where(|w| matches!(w, Work::Logcat(_))) } }
+            else if ui.add_enabled(!self.serial.is_empty(), egui::Button::new("Start")).on_disabled_hover_text("Connect a device first.").clicked() { let s = self.serial.clone(); self.start_logcat(&s) }
+            if ui.button("Clear").clicked() { self.log.all.clear(); changed = true }
+            egui::ComboBox::from_id_salt("level").selected_text(logcat::LEVELS[self.log.min].1).width(80.0).show_ui(ui, |ui| for (i, l) in logcat::LEVELS.iter().enumerate() { changed |= ui.selectable_value(&mut self.log.min, i, l.1).changed(); });
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.log.text).hint_text("Filter by tag or message").desired_width(240.0)).changed();
+            changed |= ui.checkbox(&mut self.log.mine, "Only my app").on_hover_text("Applies once the app has been run from here.").changed();
+            ui.checkbox(&mut self.log.follow, "Follow");
+            ui.weak(format!("{} of {}", self.log.view.len(), self.log.all.len()));
+        });
+        if changed || self.log.key.is_empty() { self.log.key.clear(); self.filter_log() }
+        let h = ui.text_style_height(&egui::TextStyle::Monospace);
+        let mut copy = None;
+        egui::ScrollArea::both().id_salt("logcat").auto_shrink([false, false]).stick_to_bottom(self.log.follow).show_rows(ui, h, self.log.view.len(), |ui, r| for i in &self.log.view[r] {
+            let e = &self.log.all[*i];
+            let c = match e.level { 'E' | 'F' => ui.visuals().error_fg_color, 'W' => ui.visuals().warn_fg_color, 'V' | 'D' => ui.visuals().weak_text_color(), _ => ui.visuals().text_color() };
+            let t = format!("{}  {} {:<24.24} {}", e.time, e.level, e.tag, e.msg);
+            ui.add(egui::Label::new(RichText::new(&t).monospace().color(c)).wrap_mode(egui::TextWrapMode::Extend)).context_menu(|ui| if ui.button("Copy line").clicked() { copy = Some(t.clone()) });
+        });
+        if let Some(t) = copy { self.ctx.copy_text(t) }
+    }
+
+    fn terminal_pane(&mut self, ui: &mut egui::Ui) {
+        let busy = self.jobs.values().any(|(w, _)| matches!(w, Work::Terminal));
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.term_input).font(egui::TextStyle::Monospace).hint_text(if busy { "Send input to the running command" } else { "Run a command in the project folder" }).desired_width(ui.available_width() - 130.0));
+            if r.has_focus() && ui.input(|i| i.key_pressed(Key::ArrowUp)) && let Some(l) = self.term_past.last() { self.term_input = l.clone() }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && (busy || !self.term_input.trim().is_empty()) {
+                let l = std::mem::take(&mut self.term_input);
+                if busy { for (w, j) in self.jobs.values_mut() { if matches!(w, Work::Terminal) { j.send(&l); } } }
+                else {
+                    let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or(sdk::home());
+                    let c = if cfg!(windows) { Cmd::new("cmd", &["/C", &l]) } else { Cmd::new(std::env::var("SHELL").unwrap_or("/bin/sh".into()), &["-lc", &l]) };
+                    let c = self.tools.env(c.cwd(&root));
+                    self.term.line(format!("$ {l}"));
+                    self.term_past.push(l);
+                    self.spawn(Work::Terminal, c);
+                }
+                r.request_focus();
+            }
+            if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() { self.stop_where(|w| matches!(w, Work::Terminal)) }
+            if ui.button("Clear").clicked() { self.term.clear() }
+        });
+        console(ui, &self.term, "term");
+    }
+
+    fn devices_pane(&mut self, ui: &mut egui::Ui) {
+        if self.tools.adb().is_none() { ui.label("Install platform-tools from the SDK panel to connect devices."); }
+        egui::ScrollArea::vertical().id_salt("devices").auto_shrink([false, false]).show(ui, |ui| {
+            ui.strong("Connected");
+            if self.devices.is_empty() { ui.weak("Nothing connected. On a phone, turn on USB debugging in Developer options, then plug it in."); }
+            for d in self.devices.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(if d.model.is_empty() { &d.serial } else { &d.model });
+                    ui.weak(&d.serial);
+                    match d.state.as_str() { "device" => {} "unauthorized" => { ui.colored_label(ui.visuals().warn_fg_color, "Accept the USB debugging prompt on the phone."); } s => { ui.weak(s); } }
+                    if d.state != "device" { return }
+                    let Some(adb) = self.tools.adb() else { return };
+                    if ui.small_button("Screenshot").clicked() {
+                        let out = sdk::home().join(if cfg!(target_os = "macos") { "Desktop" } else { "" }).join(format!("screenshot-{}.png", std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()));
+                        let (s, adb) = (d.serial.clone(), adb.clone());
+                        self.task(move || {
+                            let r = Cmd::new(&adb, &["-s", &s, "shell", "screencap", "-p", "/data/local/tmp/fs.png"]).output().and_then(|_| Cmd::new(&adb, &["-s", &s, "pull", "/data/local/tmp/fs.png", &out.display().to_string()]).output());
+                            let _ = Cmd::new(&adb, &["-s", &s, "shell", "rm", "-f", "/data/local/tmp/fs.png"]).output();
+                            match r { Ok(_) => Msg::Note(format!("Saved {}", out.display()), false), Err(e) => Msg::Note(e, true) }
+                        });
+                    }
+                    if d.serial.starts_with("emulator-") && ui.small_button("Shut down").clicked() { let c = sdk::adb(&adb, &d.serial, &["emu", "kill"]); self.task(move || match c.output() { Ok(_) => Msg::Note("Emulator is shutting down.".into(), false), Err(e) => Msg::Note(e, true) }) }
+                });
+            }
+            ui.add_space(8.0);
+            ui.strong("Emulators");
+            if self.tools.emulator().is_none() { ui.weak("Install the emulator package from the SDK panel to use virtual devices."); return }
+            for a in self.avds.clone() { ui.horizontal(|ui| { ui.label(&a); if ui.small_button("Start").clicked() { let c = self.tools.env(Cmd::new(self.tools.emulator().unwrap(), &["-avd", &a])); self.sdk_out.line(format!("$ {}", c.line())); self.spawn(Work::Emulator, c); } }); }
+            if self.avds.is_empty() { ui.weak("No virtual devices yet."); }
+            let images = self.system_images();
+            ui.horizontal(|ui| {
+                ui.label("New");
+                ui.add(egui::TextEdit::singleline(&mut self.avd_form.0).desired_width(120.0));
+                egui::ComboBox::from_id_salt("image").width(300.0).selected_text(if self.avd_form.1.is_empty() { "Choose a system image" } else { &self.avd_form.1 }).show_ui(ui, |ui| for i in &images { ui.selectable_value(&mut self.avd_form.1, i.clone(), i); });
+                let name = self.avd_form.0.replace(' ', "_");
+                let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !self.avd_form.1.is_empty() && !self.avds.contains(&name);
+                if let Some(m) = self.tools.avdmanager() && ui.add_enabled(ok, egui::Button::new("Create")).clicked() { let c = Cmd::new(m, &["create", "avd", "-n", &name, "-k", &self.avd_form.1, "-d", "medium_phone"]); self.sdk_job(c, false) }
+            });
+            if images.is_empty() { ui.weak("Install a system image from the SDK panel first."); }
+        });
+    }
+    fn system_images(&self) -> Vec<String> {
+        let ls = |p: PathBuf| -> Vec<PathBuf> { std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect() };
+        let Some(s) = &self.tools.sdk else { return vec![] };
+        let mut v: Vec<String> = ls(s.join("system-images")).into_iter().flat_map(ls).flat_map(ls).filter_map(|p| Some(p.strip_prefix(s).ok()?.to_string_lossy().replace(['/', '\\'], ";"))).collect();
+        v.sort();
+        v
+    }
+
+    fn sdk_pane(&mut self, ui: &mut egui::Ui) {
+        let show = |p: &Option<PathBuf>| p.as_ref().map_or("not found".into(), |p| p.display().to_string());
+        ui.horizontal(|ui| {
+            ui.strong("SDK"); ui.label(show(&self.tools.sdk));
+            if ui.small_button("Change").clicked() && let Some(d) = rfd::FileDialog::new().pick_folder() { self.cfg.sdk = Some(d); self.cfg.save(); self.redetect() }
+            ui.add_space(12.0);
+            ui.strong("JDK"); ui.label(show(&self.tools.jdk));
+            if ui.small_button("Change").clicked() && let Some(d) = rfd::FileDialog::new().pick_folder() { self.cfg.jdk = Some(d); self.cfg.save(); self.redetect() }
+        });
+        let working = self.jobs.values().any(|(w, _)| matches!(w, Work::Sdk { .. }));
+        if self.tools.sdkmanager().is_none() {
+            ui.horizontal(|ui| {
+                ui.label("Google's command-line tools are needed to install SDK packages.");
+                let to = self.tools.sdk.clone().unwrap_or_else(sdk::default_sdk);
+                if !cfg!(windows) && ui.add_enabled(!working, egui::Button::new("Download them")).clicked() { let _ = std::fs::create_dir_all(&to); let c = Cmd::new("/bin/sh", &["-c", &sdk::bootstrap_script(&to)]); self.sdk_job(c, true) }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.packages_busy, egui::Button::new("Load package list")).clicked() { self.list_packages() }
+                if self.packages_busy { ui.spinner(); }
+                ui.add(egui::TextEdit::singleline(&mut self.sdk_filter).hint_text("Filter, such as platforms or build-tools").desired_width(280.0));
+            });
+        }
+        if working { ui.horizontal(|ui| {
+            ui.spinner();
+            let r = ui.add(egui::TextEdit::singleline(&mut self.sdk_input).hint_text("Answer a prompt, such as y").desired_width(220.0));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { let l = std::mem::take(&mut self.sdk_input); for (w, j) in self.jobs.values_mut() { if matches!(w, Work::Sdk { .. }) { j.send(&l); } } self.sdk_out.feed(&format!("{l}\n")); r.request_focus() }
+            if ui.button("Stop").clicked() { self.stop_where(|w| matches!(w, Work::Sdk { .. })) }
+        }); }
+        let list: Vec<sdk::Package> = match &self.packages { Ok(v) => v.iter().filter(|p| { let q = self.sdk_filter.to_lowercase(); if q.is_empty() { p.installed || !p.path.contains(';') } else { p.path.to_lowercase().contains(&q) || p.desc.to_lowercase().contains(&q) } }).cloned().collect(), Err(e) => { ui.colored_label(ui.visuals().error_fg_color, e); vec![] } };
+        if list.is_empty() || working { console(ui, &self.sdk_out, "sdkout"); return }
+        egui::ScrollArea::vertical().id_salt("packages").auto_shrink([false, false]).show_rows(ui, 22.0, list.len(), |ui, r| for p in &list[r] {
+            ui.horizontal(|ui| {
+                ui.set_height(18.0);
+                let m = self.tools.sdkmanager().unwrap_or_default();
+                if p.installed { if ui.small_button("Remove").clicked() { self.sdk_job(Cmd::new(m, &["--uninstall", &p.path]), true) } }
+                else if ui.small_button("Install").clicked() { self.sdk_job(Cmd::new(m, &["--install", &p.path]), true) }
+                ui.monospace(&p.path);
+                ui.weak(format!("{}  {}", p.version, p.desc));
+            });
+        });
+    }
+
+    fn search_pane(&mut self, ui: &mut egui::Ui) {
+        let mut go = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.search.query).hint_text("Find in files").desired_width(260.0));
+            if self.search.focus { r.request_focus(); self.search.focus = false }
+            go |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            go |= ui.checkbox(&mut self.search.case, "Case").changed();
+            go |= ui.checkbox(&mut self.search.word, "Whole word").changed();
+            go |= ui.checkbox(&mut self.search.regex, "Regex").changed();
+            ui.add(egui::TextEdit::singleline(&mut self.search.with).hint_text("Replace with").desired_width(160.0));
+            if ui.add_enabled(!self.search.hits.is_empty() && !self.search.busy, egui::Button::new("Replace all…")).clicked() { self.dialog = Some(Dialog::Replace) }
+            if !self.search.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, "That regex is not valid."); }
+            else if self.search.busy { ui.spinner(); } else if !self.search.hits.is_empty() { let n = self.search.hits.len(); ui.weak(if n >= 5000 { "First 5,000 matches".into() } else { format!("{n} lines") }); }
+            else if self.search.turn > 0 && !self.search.query.is_empty() { ui.weak("No matches"); }
+        });
+        if go { self.save_all(); self.run_search() }
+        let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+        let h = ui.text_style_height(&egui::TextStyle::Monospace);
+        let mut open = None;
+        egui::ScrollArea::both().id_salt("hits").auto_shrink([false, false]).show_rows(ui, h, self.search.hits.len(), |ui, r| for x in &self.search.hits[r] {
+            ui.horizontal(|ui| { if ui.link(format!("{}:{}", rel(&x.file, &root), x.line)).clicked() { open = Some((x.file.clone(), x.line)) } ui.add(egui::Label::new(RichText::new(&x.text).monospace()).wrap_mode(egui::TextWrapMode::Extend)); });
+        });
+        if let Some((f, l)) = open { self.open_file(&f, Some((l, 1))) }
+    }
+
+    fn apk_pane(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = &self.apk else { ui.spinner(); return };
+        ui.horizontal(|ui| { ui.strong(r.path.file_name().unwrap_or_default().to_string_lossy()); ui.label(apk::size(r.total)); ui.weak(format!("{} dex file{}, {} method references", r.dex, if r.dex == 1 { "" } else { "s" }, r.methods)); });
+        ui.columns(2, |c| {
+            egui::ScrollArea::vertical().id_salt("groups").auto_shrink([false, false]).show(&mut c[0], |ui| {
+                let max = r.groups.first().map_or(1, |g| g.1.max(1)) as f32;
+                for (n, s) in &r.groups { ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(120.0, 12.0), egui::Sense::hover());
+                    ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(120.0 * *s as f32 / max, 12.0)), 2, ACCENT);
+                    ui.label(n); ui.weak(apk::size(*s));
+                }); }
+            });
+            egui::ScrollArea::both().id_salt("apkfiles").auto_shrink([false, false]).show_rows(&mut c[1], 18.0, r.files.len(), |ui, q| for (n, p, s) in &r.files[q] { ui.horizontal(|ui| { ui.label(apk::size(*p)); ui.weak(format!("{} unpacked", apk::size(*s))); ui.label(n); }); });
+        });
+    }
+
+    pub fn show_palette(&mut self) {
+        let Some(mut p) = self.palette.take() else { return };
+        let Some(proj) = &self.project else { return };
+        if !p.fresh {
+            let mut v: Vec<(i32, (String, String, PathBuf, usize))> = match p.mode {
+                Pal::Files => proj.index.files.iter().filter_map(|f| { let n = f.file_name()?.to_string_lossy().to_string(); let s = if p.query.contains('/') { fuzzy(&p.query, &rel(f, &proj.root))? } else { fuzzy(&p.query, &n)? }; Some((s, (n, rel(f.parent()?, &proj.root), f.clone(), 0))) }).collect(),
+                Pal::Symbols => proj.index.symbols.iter().filter_map(|s| Some((fuzzy(&p.query, &s.name)?, (s.name.clone(), format!("{} {} {}:{}", s.kind, s.container, rel(&s.file, &proj.root), s.line), s.file.clone(), s.line)))).collect(),
+                Pal::Line => vec![],
+            };
+            v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            p.rows = v.into_iter().take(200).map(|x| x.1).collect();
+            p.fresh = true;
+            p.sel = 0;
+        }
+        let (mut close, mut go) = (false, None);
+        let ctx = self.ctx.clone();
+        ctx.input_mut(|i| {
+            close |= i.consume_key(egui::Modifiers::NONE, Key::Escape);
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) { p.sel = (p.sel + 1).min(p.rows.len().saturating_sub(1)) }
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) { p.sel = p.sel.saturating_sub(1) }
+            if i.consume_key(egui::Modifiers::NONE, Key::Enter) { go = Some(p.sel) }
+        });
+        let r = egui::Area::new(egui::Id::unique("palette")).anchor(Align2::CENTER_TOP, [0.0, 90.0]).order(egui::Order::Foreground).show(&ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(620.0);
+            let hint = match p.mode { Pal::Files => "File name", Pal::Symbols => "Class, function or resource", Pal::Line => "Line number" };
+            let r = ui.add(egui::TextEdit::singleline(&mut p.query).hint_text(hint).desired_width(f32::INFINITY));
+            r.request_focus();
+            if r.changed() { p.fresh = false }
+            let first = p.sel.saturating_sub(13);
+            for (i, (n, d, _, _)) in p.rows.iter().enumerate().skip(first).take(14) {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), egui::Sense::click());
+                if i == p.sel || resp.hovered() { ui.painter().rect_filled(rect, 3, if i == p.sel { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.weak_bg_fill }); }
+                let pt = ui.painter().with_clip_rect(rect);
+                let u = pt.text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, n, FontId::proportional(13.5), ui.visuals().strong_text_color());
+                pt.text(egui::pos2(u.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, d, FontId::proportional(11.5), ui.visuals().weak_text_color());
+                if resp.clicked() { go = Some(i) }
+            }
+            if p.rows.is_empty() && p.mode != Pal::Line { ui.weak(if proj.indexing { "Indexing" } else { "No matches" }); }
+        }));
+        close |= ctx.input(|i| i.pointer.any_pressed()) && !r.response.contains_pointer();
+        if let Some(i) = go {
+            if p.mode == Pal::Line { if let (Ok(l), Some(b)) = (p.query.trim().parse::<usize>(), self.buffers.get_mut(self.active)) { b.goto = Some((l, 1)) } }
+            else if let Some((_, _, f, l)) = p.rows.get(i).cloned() { self.open_file(&f, if l > 0 { Some((l, 1)) } else { None }) }
+            return;
+        }
+        if !close { self.palette = Some(p) }
+    }
+
+    pub fn show_dialog(&mut self) {
+        let Some(mut d) = self.dialog.take() else { return };
+        let ctx = self.ctx.clone();
+        let mut keep = true;
+        let r = egui::Modal::new(egui::Id::unique("dialog")).show(&ctx, |ui| {
+            ui.set_width(440.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            match &mut d {
+                Dialog::NewProject { name, pkg, parent, kind, error } => {
+                    ui.heading("New project");
+                    egui::Grid::new("np").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label("App name");
+                        let old = suggested(name);
+                        if ui.add(egui::TextEdit::singleline(name).desired_width(280.0)).changed() && *pkg == old { *pkg = suggested(name) }
+                        ui.end_row();
+                        ui.label("Package"); ui.add(egui::TextEdit::singleline(pkg).desired_width(280.0)); ui.end_row();
+                        ui.label("Kind"); egui::ComboBox::from_id_salt("kind").width(280.0).selected_text(kind.label()).show_ui(ui, |ui| for t in Template::ALL { ui.selectable_value(kind, t, t.label()); }); ui.end_row();
+                        ui.label("Folder"); ui.horizontal(|ui| { ui.label(parent.join(name.replace(' ', "")).display().to_string()); if ui.small_button("Change").clicked() && let Some(f) = rfd::FileDialog::new().pick_folder() { *parent = f } }); ui.end_row();
+                    });
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Create project").clicked() {
+                            let dir = parent.join(name.replace(' ', ""));
+                            match templates::create(&dir, name.trim(), pkg, *kind, self.tools.sdk.as_deref()) { Ok(()) => { keep = false; self.open_project(dir) } Err(e) => *error = e }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::NewFile { dir, name, folder, error } => {
+                    ui.heading(if *folder { "New folder" } else { "New file" });
+                    ui.weak(dir.display().to_string());
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text(if *folder { "Folder name" } else { "Name with extension, such as Details.kt" }).desired_width(f32::INFINITY));
+                    if name.is_empty() { r.request_focus() }
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() || enter {
+                            let p = dir.join(name.trim());
+                            let res = if name.trim().is_empty() { Err("Enter a name.".to_string()) } else if p.exists() { Err("That name is already used here.".into()) }
+                                else if *folder { std::fs::create_dir_all(&p).map_err(|e| e.to_string()) }
+                                else { std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, starter(&p))).map_err(|e| e.to_string()) };
+                            match res { Ok(()) => { keep = false; self.open_dirs.insert(dir.clone()); self.reindex(); self.refresh_git(); if !*folder { self.open_file(&p, None) } } Err(e) => *error = e }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::Rename { path, name, error } => {
+                    ui.heading("Rename");
+                    ui.weak("Renames the file only. Code that refers to it is not changed.");
+                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Rename").clicked() || enter {
+                            let to = path.with_file_name(name.trim());
+                            if name.trim().is_empty() || name.contains(['/', '\\']) { *error = "That name can't be used.".into() }
+                            else if to.exists() { *error = "That name is already used here.".into() }
+                            else if self.buffers.iter().any(|b| b.dirty() && b.path.starts_with(&*path)) { *error = "Save the open file first.".into() }
+                            else { match std::fs::rename(&*path, &to) { Ok(()) => { keep = false; self.buffers.retain(|b| !b.path.starts_with(&*path)); self.reindex(); self.refresh_git(); if to.is_file() { self.open_file(&to, None) } } Err(e) => *error = e.to_string() } }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::Delete(p) => {
+                    ui.heading(format!("Delete {}?", p.file_name().unwrap_or_default().to_string_lossy()));
+                    ui.label(if p.is_dir() { "The folder and everything in it will be deleted. This can't be undone." } else { "This can't be undone." });
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Delete").color(ui.visuals().error_fg_color)).clicked() {
+                            keep = false;
+                            let r = if p.is_dir() { std::fs::remove_dir_all(&*p) } else { std::fs::remove_file(&*p) };
+                            match r { Ok(()) => { self.buffers.retain(|b| !b.path.starts_with(&*p)); self.reindex(); self.refresh_git() } Err(e) => self.notify(e.to_string(), true) }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::Replace => {
+                    let n = self.search.hits.iter().map(|h| &h.file).collect::<std::collections::HashSet<_>>().len();
+                    ui.heading(format!("Replace in {n} file{}?", if n == 1 { "" } else { "s" }));
+                    ui.label(format!("Every match of \"{}\" becomes \"{}\". This edits the files on disk.", self.search.query, self.search.with));
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace").clicked() { keep = false; self.replace_in_files() }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::CloseBuffer(_) | Dialog::Quit | Dialog::OpenProject(_) => {
+                    let names: Vec<String> = if let Dialog::CloseBuffer(i) = &d { self.buffers.get(*i).map(|b| b.name()).into_iter().collect() } else { self.buffers.iter().filter(|b| b.dirty()).map(|b| b.name()).collect() };
+                    ui.heading("Save changes?");
+                    ui.label(names.join(", "));
+                    ui.horizontal(|ui| {
+                        let save = ui.button("Save").clicked();
+                        let drop = ui.button("Discard").clicked();
+                        if ui.button("Cancel").clicked() { keep = false }
+                        if save || drop {
+                            keep = false;
+                            if save && !self.save_all() { return }
+                            match &d {
+                                Dialog::CloseBuffer(i) => self.close_buffer(*i, true),
+                                Dialog::OpenProject(p) => { let p = p.clone(); self.buffers.clear(); self.open_project(p) }
+                                _ => self.quit(),
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        if keep && !r.should_close() && self.dialog.is_none() { self.dialog = Some(d) }
+    }
+
+    fn replace_in_files(&mut self) {
+        if !self.save_all() { return }
+        let s = &self.search;
+        let Ok(re) = project::search_regex(&s.query, s.case, s.word, s.regex) else { return };
+        let mut files: Vec<PathBuf> = s.hits.iter().map(|h| h.file.clone()).collect();
+        files.dedup();
+        let (mut n, mut err) = (0, None);
+        for f in &files {
+            let Ok(t) = std::fs::read_to_string(f) else { continue };
+            let new = if s.regex { re.replace_all(&t, s.with.as_str()) } else { re.replace_all(&t, regex::NoExpand(&s.with)) };
+            if new != t { match std::fs::write(f, new.as_bytes()) { Ok(()) => n += 1, Err(e) => err = Some(format!("{}: {e}", f.display())) } }
+        }
+        for b in &mut self.buffers { b.check_disk() }
+        self.notify(err.clone().unwrap_or(format!("Changed {n} file{}.", if n == 1 { "" } else { "s" })), err.is_some());
+        self.reindex();
+        self.refresh_git();
+        self.run_search();
+    }
+}
+
+fn suggested(name: &str) -> String { format!("com.example.{}", name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect::<String>()) }
+
+/// First lines for a new file, with the package taken from its folder.
+fn starter(p: &Path) -> String {
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let parts: Vec<String> = p.parent().map(|d| d.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    let pkg = parts.iter().rposition(|c| c == "java" || c == "kotlin").map(|i| parts[i + 1..].join(".")).unwrap_or_default();
+    let head = |semi: &str| if pkg.is_empty() { String::new() } else { format!("package {pkg}{semi}\n\n") };
+    let dir = parts.last().cloned().unwrap_or_default();
+    match p.extension().and_then(|e| e.to_str()) {
+        Some("kt") => format!("{}class {stem} {{\n}}\n", head("")),
+        Some("java") => format!("{}public class {stem} {{\n}}\n", head(";")),
+        Some("xml") if dir.starts_with("layout") => "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    android:layout_width=\"match_parent\"\n    android:layout_height=\"match_parent\"\n    android:orientation=\"vertical\">\n\n</LinearLayout>\n".into(),
+        Some("xml") if dir.starts_with("values") => "<resources>\n</resources>\n".into(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn new_files_know_their_package() {
+        assert!(starter(Path::new("/p/app/src/main/java/com/a/b/Foo.kt")).starts_with("package com.a.b\n\nclass Foo"));
+        assert!(starter(Path::new("/p/res/layout/a.xml")).contains("LinearLayout"));
+        assert_eq!(starter(Path::new("/p/notes.txt")), "");
+    }
+}

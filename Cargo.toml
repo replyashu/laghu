@@ -1,0 +1,20 @@
+[package]
+name = "ferrostudio"
+version = "0.1.0"
+edition = "2024"
+description = "A small native Android IDE written in Rust"
+license = "Apache-2.0"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+rfd = "0.15"
+roxmltree = "0.20"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+regex = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

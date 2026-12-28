@@ -1,0 +1,364 @@
+//! One open file and its editor widget.
+use crate::complete::{self, Item};
+use crate::classfile::Library;
+use crate::project::{Index, Problem};
+use crate::syntax::{self, Kind, Lang};
+use eframe::egui::{self, Color32, Event, FontId, Key, Modifiers, Rect, Stroke, pos2, vec2};
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub struct Popup { items: Vec<Item>, sel: usize }
+
+pub struct Buffer {
+    pub path: PathBuf, pub text: String, pub lang: Lang,
+    saved: String, mtime: Option<SystemTime>,
+    pub conflict: bool,
+    pub cursor: usize, sel_from: usize,
+    /// 1-based line and column to jump to on the next frame.
+    pub goto: Option<(usize, usize)>,
+    popup: Option<Popup>,
+    accepted: bool,
+    /// Highlighted text. The laid-out galley is not kept, because egui may rebuild its font texture at any time.
+    job: Option<(u64, LayoutJob)>,
+}
+
+pub struct Theme { pub dark: bool, pub size: f32 }
+
+impl Theme {
+    pub fn color(&self, k: Kind) -> Color32 {
+        let c = |d: u32, l: u32| { let v = if self.dark { d } else { l }; Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8) };
+        match k {
+            Kind::Text => c(0xd3d7d9, 0x24292c), Kind::Keyword => c(0xe08a63, 0xa8401c), Kind::Type => c(0x7fc4c9, 0x0f6b75),
+            Kind::Str => c(0x9bbf7e, 0x3f7020), Kind::Num => c(0xc7a3dd, 0x7a3f9d), Kind::Comment => c(0x7b8589, 0x737d81),
+            Kind::Annotation => c(0xd8bd6a, 0x806000), Kind::Tag => c(0xe08a63, 0xa8401c), Kind::Attr => c(0x7fc4c9, 0x0f6b75), Kind::Func => c(0xe3cf94, 0x6b5300),
+        }
+    }
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> { std::fs::metadata(p).and_then(|m| m.modified()).ok() }
+fn byte(s: &str, ch: usize) -> usize { s.char_indices().nth(ch).map_or(s.len(), |x| x.0) }
+fn chars(s: &str) -> usize { s.chars().count() }
+
+impl Buffer {
+    pub fn open(path: &Path) -> Result<Buffer, String> {
+        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        if len > 5_000_000 { return Err("This file is over 5 MB, too large for the editor.".into()) }
+        let text = std::fs::read_to_string(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { "This is a binary file.".into() } else { e.to_string() })?;
+        Ok(Buffer { path: path.into(), lang: Lang::of(path), saved: text.clone(), text, mtime: mtime(path), conflict: false, cursor: 0, sel_from: 0, goto: None, popup: None, accepted: false, job: None })
+    }
+    pub fn dirty(&self) -> bool { self.text != self.saved }
+    pub fn name(&self) -> String { self.path.file_name().unwrap_or_default().to_string_lossy().into() }
+    /// Ok(false) means the file changed on disk and nothing was written.
+    pub fn save(&mut self, force: bool) -> Result<bool, String> {
+        if !force && !self.dirty() { return Ok(true) }
+        if !force && mtime(&self.path) != self.mtime { self.conflict = true; return Ok(false) }
+        std::fs::write(&self.path, &self.text).map_err(|e| format!("Could not save {}: {e}", self.path.display()))?;
+        self.saved = self.text.clone();
+        self.mtime = mtime(&self.path);
+        self.conflict = false;
+        Ok(true)
+    }
+    pub fn reload(&mut self) {
+        if let Ok(t) = std::fs::read_to_string(&self.path) { self.text = t.clone(); self.saved = t; }
+        self.mtime = mtime(&self.path);
+        self.conflict = false;
+    }
+    /// Picks up edits made by other programs without losing unsaved work.
+    pub fn check_disk(&mut self) {
+        let m = mtime(&self.path);
+        if m.is_none() || m == self.mtime { return }
+        if self.dirty() { self.conflict = true } else { self.reload() }
+    }
+    pub fn line_col(&self) -> (usize, usize) {
+        let before = &self.text[..byte(&self.text, self.cursor)];
+        (before.matches('\n').count() + 1, chars(before.rsplit('\n').next().unwrap_or("")) + 1)
+    }
+    pub fn word(&self) -> &str { complete::word_at(&self.text, byte(&self.text, self.cursor)) }
+    pub fn selection(&self) -> &str { &self.text[byte(&self.text, self.cursor.min(self.sel_from))..byte(&self.text, self.cursor.max(self.sel_from))] }
+    pub fn id(&self) -> egui::Id { egui::Id::unique(("editor", &self.path)) }
+
+    fn set_cursor(&mut self, ctx: &egui::Context, from: usize, to: usize) {
+        let mut s = egui::TextEdit::load_state(ctx, self.id()).unwrap_or_default();
+        s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(egui::text::CharIndex(from)), CCursor::new(egui::text::CharIndex(to)))));
+        egui::TextEdit::store_state(ctx, self.id(), s);
+        (self.sel_from, self.cursor) = (from, to);
+    }
+    pub fn replace(&mut self, ctx: &egui::Context, from: usize, to: usize, with: &str) {
+        let (a, b) = (byte(&self.text, from), byte(&self.text, to));
+        self.text.replace_range(a..b, with);
+        let c = from + chars(with);
+        self.set_cursor(ctx, c, c);
+    }
+    pub fn select(&mut self, ctx: &egui::Context, bytes: std::ops::Range<usize>) {
+        let a = chars(&self.text[..bytes.start]);
+        let b = a + chars(&self.text[bytes.clone()]);
+        self.set_cursor(ctx, a, b);
+        let (line, col) = self.line_col();
+        self.goto = Some((line, col));
+        self.set_cursor(ctx, a, b);
+    }
+    pub fn offer_imports(&mut self, lib: &Library) -> bool {
+        let items = complete::import_choices(self.word(), lib);
+        let any = !items.is_empty();
+        self.popup = any.then_some(Popup { items, sel: 0 });
+        any
+    }
+
+    fn accept(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.popup.take() else { return };
+        self.accepted = true;
+        let item = &p.items[p.sel];
+        let at = byte(&self.text, self.cursor);
+        let start = complete::word_start(&self.text, at);
+        let end = if self.word() == item.label { start + item.label.len() } else { at };
+        self.text.replace_range(start..end, &item.insert);
+        let mut c = start + item.insert.len();
+        if item.insert.ends_with("=\"\"") { c -= 1 }
+        if let Some((pos, line)) = item.import.as_ref().and_then(|f| complete::import_edit(&self.text, f, self.lang)) {
+            self.text.insert_str(pos, &line);
+            if pos <= c { c += line.len() }
+        }
+        let c = chars(&self.text[..c]);
+        self.set_cursor(ctx, c, c);
+    }
+
+    fn lines_selected(&self) -> std::ops::Range<usize> {
+        let (a, b) = (byte(&self.text, self.cursor.min(self.sel_from)), byte(&self.text, self.cursor.max(self.sel_from)));
+        let s = self.text[..a].rfind('\n').map_or(0, |i| i + 1);
+        // A selection ending at the start of a line does not include that line.
+        let b = if b > a && self.text[..b].ends_with('\n') { b - 1 } else { b };
+        s..self.text[b..].find('\n').map_or(self.text.len(), |i| b + i)
+    }
+    pub fn toggle_comment(&mut self, ctx: &egui::Context) {
+        let r = self.lines_selected();
+        let block = &self.text[r.clone()];
+        let new = if let Some(c) = self.lang.line_comment() {
+            let body = |l: &str| !l.trim().is_empty();
+            let all = block.lines().filter(|l| body(l)).all(|l| l.trim_start().starts_with(c));
+            let pad = block.lines().filter(|l| body(l)).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+            block.split('\n').map(|l| if !body(l) { l.to_string() } else if all {
+                let i = l.find(c).unwrap();
+                format!("{}{}", &l[..i], l[i + c.len()..].strip_prefix(' ').unwrap_or(&l[i + c.len()..]))
+            } else { format!("{}{c} {}", &l[..pad], &l[pad..]) }).collect::<Vec<_>>().join("\n")
+        } else if self.lang == Lang::Xml {
+            let t = block.trim();
+            match t.strip_prefix("<!--").and_then(|t| t.strip_suffix("-->")) { Some(i) => block.replace(t, i.trim()), None => block.replace(t, &format!("<!-- {t} -->")) }
+        } else { return };
+        let many = self.cursor != self.sel_from;
+        let a = chars(&self.text[..r.start]);
+        let old_len = chars(block);
+        self.replace(ctx, a, a + old_len, &new);
+        let end = a + chars(&new);
+        self.set_cursor(ctx, if many { a } else { end }, end);
+    }
+    pub fn duplicate_line(&mut self, ctx: &egui::Context) {
+        let r = self.lines_selected();
+        let copy = format!("\n{}", &self.text[r.clone()]);
+        let (c, n) = (self.cursor, chars(&copy));
+        self.text.insert_str(r.end, &copy);
+        self.set_cursor(ctx, c + n, c + n);
+    }
+    fn newline(&mut self, ctx: &egui::Context) {
+        let (a, b) = (self.cursor.min(self.sel_from), self.cursor.max(self.sel_from));
+        let (ba, bb) = (byte(&self.text, a), byte(&self.text, b));
+        let line = self.text[..ba].rsplit('\n').next().unwrap_or("");
+        let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let t = line.trim_end();
+        let opens = t.ends_with(['{', '(', '[']) || (self.lang == Lang::Kotlin && t.ends_with("->"))
+            || (self.lang == Lang::Xml && t.ends_with('>') && t.rfind('<').is_some_and(|i| !t[i..].starts_with("</") && !t.ends_with("/>") && !t.ends_with("-->") && !t.ends_with("?>")));
+        let closes = self.text[bb..].starts_with(['}', ')', ']']) || self.text[bb..].starts_with("</");
+        let mut s = format!("\n{indent}{}", if opens { "    " } else { "" });
+        let c = a + chars(&s);
+        if opens && closes { s += &format!("\n{indent}") }
+        self.replace(ctx, a, b, &s);
+        self.set_cursor(ctx, c, c);
+    }
+
+    /// Handles keys that a plain text box would treat differently. Returns true if text changed.
+    fn keys(&mut self, ui: &egui::Ui, ctx: &egui::Context) -> bool {
+        let hit = |m, k| ui.input_mut(|i| i.consume_key(m, k));
+        if let Some(p) = &mut self.popup {
+            if hit(Modifiers::NONE, Key::Escape) { self.popup = None; return false }
+            if hit(Modifiers::NONE, Key::ArrowDown) { p.sel = (p.sel + 1) % p.items.len(); return false }
+            if hit(Modifiers::NONE, Key::ArrowUp) { p.sel = (p.sel + p.items.len() - 1) % p.items.len(); return false }
+            if hit(Modifiers::NONE, Key::Enter) || hit(Modifiers::NONE, Key::Tab) { self.accept(ctx); return true }
+        }
+        if hit(Modifiers::NONE, Key::Enter) { self.newline(ctx); return true }
+        if hit(Modifiers::COMMAND, Key::Slash) { self.toggle_comment(ctx); return true }
+        if hit(Modifiers::COMMAND, Key::D) { self.duplicate_line(ctx); return true }
+        if self.cursor != self.sel_from || !matches!(self.lang, Lang::Kotlin | Lang::Java | Lang::Json | Lang::Xml) { return false }
+        // Pair brackets and quotes, and step over a closer that is already there.
+        let typed = ui.input(|i| { let mut t = i.events.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.clone()) } else { None }); t.next().filter(|_| t.next().is_none()) });
+        let Some(t) = typed.filter(|t| t.len() == 1) else { return false };
+        let ch = t.chars().next().unwrap();
+        let next = self.text[byte(&self.text, self.cursor)..].chars().next();
+        let prev = self.text[..byte(&self.text, self.cursor)].chars().next_back();
+        let eat = || ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_))));
+        if next == Some(ch) && matches!(ch, ')' | ']' | '}' | '"') { eat(); let c = self.cursor + 1; self.set_cursor(ctx, c, c); return false }
+        let close = match ch { '(' => ')', '[' => ']', '{' => '}', '"' => '"', _ => return false };
+        let room = next.is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';' | '>' | '/'));
+        if !room || (ch == '"' && prev.is_some_and(|p| p.is_alphanumeric() || p == '"')) { return false }
+        eat();
+        let c = self.cursor;
+        self.replace(ctx, c, c, &format!("{ch}{close}"));
+        self.set_cursor(ctx, c + 1, c + 1);
+        true
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, th: &Theme, ix: &Index, lib: &Library, problems: &[Problem]) {
+        let ctx = ui.ctx().clone();
+        let id = self.id();
+        let font = FontId::monospace(th.size);
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let mut typed = false;
+        let before = self.text.len();
+        if focused {
+            typed = self.keys(ui, &ctx);
+            if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) { self.suggest(ix, lib, true) }
+        } else { self.popup = None }
+        if let Some((l, c)) = self.goto {
+            let at: usize = self.text.split_inclusive('\n').take(l.max(1) - 1).map(chars).sum();
+            let len = self.text.split('\n').nth(l.max(1) - 1).map_or(0, chars);
+            let at = (at + (c.max(1) - 1).min(len)).min(chars(&self.text));
+            // Keep a selection made by find.
+            if self.cursor != at || self.sel_from == at { self.set_cursor(&ctx, at, at) }
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        let lines = self.text.matches('\n').count() + 1;
+        let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let gutter = cw * (lines.to_string().len().max(3) as f32) + 26.0;
+        let (lang, cache) = (self.lang, &mut self.job);
+        let key = (th.dark as u64) | ((th.size * 10.0) as u64) << 1;
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
+            let s = buf.as_str();
+            if !cache.as_ref().is_some_and(|(k, j)| *k == key && j.text == s) {
+                let mut job = LayoutJob::default();
+                for (r, k) in syntax::lex(s, lang) { job.append(&s[r], 0.0, TextFormat::simple(FontId::monospace(th.size), th.color(k))) }
+                job.wrap.max_width = f32::INFINITY;
+                *cache = Some((key, job));
+            }
+            let job = cache.as_ref().unwrap().1.clone();
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let clip = ui.available_rect_before_wrap();
+        let goto = self.goto.take();
+        let bg = ui.visuals().extreme_bg_color;
+        let text = &mut self.text;
+        let out = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+            let out = egui::TextEdit::multiline(text).id(id).code_editor().font(font.clone())
+                .frame(egui::Frame::NONE.fill(bg).inner_margin(egui::Margin { left: gutter.min(127.0) as i8, right: 8, top: 4, bottom: 80 })).desired_width(f32::INFINITY).min_size(ui.available_size()).layouter(&mut layouter).show(ui);
+            if let (Some(_), Some(c)) = (goto, out.cursor_range) {
+                ui.scroll_to_rect(out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2()), Some(egui::Align::Center));
+            }
+            out
+        }).inner;
+        if let Some(r) = out.cursor_range { (self.sel_from, self.cursor) = (r.secondary.index.0, r.primary.index.0) }
+        let changed = typed || self.text.len() != before || out.response.changed();
+
+        // Gutter, current line and problem marks are painted over the scrolled text.
+        let p = ui.painter().with_clip_rect(clip);
+        p.rect_filled(Rect::from_min_size(clip.min, vec2(gutter - 8.0, clip.height())), 0, bg);
+        let cur = out.cursor_range.map(|c| out.galley.layout_from_cursor(c.primary).row);
+        for (i, row) in out.galley.rows.iter().enumerate() {
+            let y = out.galley_pos.y + row.rect().center().y;
+            if y < clip.top() - 20.0 { continue }
+            if y > clip.bottom() + 20.0 { break }
+            let prob = problems.iter().filter(|p| p.line == i + 1).max_by_key(|p| p.error);
+            let c = if Some(i) == cur { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+            p.text(pos2(clip.left() + gutter - 18.0, y), egui::Align2::RIGHT_CENTER, i + 1, FontId::monospace(th.size * 0.9), c);
+            if let Some(pr) = prob {
+                let c = if pr.error { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
+                let left = out.galley_pos.x + row.glyphs.iter().find(|g| !g.chr.is_whitespace()).map_or(0.0, |g| g.pos.x);
+                p.with_clip_rect(Rect::from_min_max(pos2(clip.left() + gutter - 8.0, clip.top()), clip.max))
+                    .hline(left..=(out.galley_pos.x + row.rect().right()).max(left + 8.0), out.galley_pos.y + row.rect().bottom(), Stroke::new(1.5, c));
+                p.circle_filled(pos2(clip.left() + 8.0, y), 3.5, c);
+                let hot = Rect::from_min_max(pos2(clip.left(), y - th.size * 0.7), pos2(clip.left() + gutter - 8.0, y + th.size * 0.7));
+                ui.interact(hot, id.with(("problem", i)), egui::Sense::hover()).on_hover_text(&pr.msg);
+            }
+        }
+        // Accepting an entry finishes the word, so the list must not reopen for it.
+        if std::mem::take(&mut self.accepted) { self.popup = None }
+        else if changed && focused {
+            let at = byte(&self.text, self.cursor);
+            let last = self.text[..at].chars().next_back();
+            let pasted = self.text.len().abs_diff(before) > 4;
+            if last.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '<' | '/' | '@' | ':')) && !pasted { self.suggest(ix, lib, false) } else { self.popup = None }
+        } else if self.popup.is_some() && ui.input(|i| i.key_pressed(Key::Home) || i.key_pressed(Key::End) || i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowRight) || i.pointer.primary_clicked()) && !typed {
+            // Clicking an entry is handled below, before the popup closes.
+            if !ui.input(|i| i.pointer.primary_clicked()) { self.popup = None }
+        }
+        let at = out.cursor_range.map_or(out.galley_pos, |c| out.galley.pos_from_cursor(c.primary).left_bottom() + out.galley_pos.to_vec2());
+        let mut pick = None;
+        if let Some(pp) = &self.popup {
+            let r = egui::Area::new(id.with("popup")).order(egui::Order::Foreground).fixed_pos(at + vec2(-4.0, 4.0)).constrain_to(ctx.content_rect()).show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(520.0);
+                    let first = pp.sel.saturating_sub(7);
+                    for (i, it) in pp.items.iter().enumerate().skip(first).take(8) {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(520.0, 20.0), egui::Sense::click());
+                        if i == pp.sel || resp.hovered() { ui.painter().rect_filled(rect, 3, if i == pp.sel { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.bg_fill }); }
+                        let p = ui.painter().with_clip_rect(rect);
+                        let used = p.text(rect.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, &it.label, FontId::monospace(12.5), ui.visuals().strong_text_color());
+                        let detail = p.layout_no_wrap(it.detail.clone(), FontId::proportional(11.5), ui.visuals().weak_text_color());
+                        let x = (rect.right() - 6.0 - detail.size().x).max(used.right() + 12.0);
+                        p.galley(pos2(x, rect.center().y - detail.size().y / 2.0), detail, Color32::GRAY);
+                        if resp.clicked() { pick = Some(i) }
+                    }
+                });
+            });
+            if pick.is_none() && ui.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer() { self.popup = None }
+        }
+        if let Some(i) = pick { if let Some(p) = &mut self.popup { p.sel = i } self.accept(&ctx); ctx.memory_mut(|m| m.request_focus(id)); }
+    }
+
+    fn suggest(&mut self, ix: &Index, lib: &Library, explicit: bool) {
+        let items = complete::complete(&self.text, byte(&self.text, self.cursor), self.lang, ix, lib, explicit);
+        self.popup = (!items.is_empty()).then_some(Popup { items, sel: 0 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn buf(name: &str, s: &str) -> (Buffer, egui::Context) {
+        let at = chars(&s[..s.find('|').unwrap()]);
+        let t = s.replace('|', "");
+        (Buffer { path: name.into(), lang: Lang::of(Path::new(name)), saved: t.clone(), text: t, mtime: None, conflict: false, cursor: at, sel_from: at, goto: None, popup: None, accepted: false, job: None }, egui::Context::default())
+    }
+    fn at(b: &Buffer) -> String { let mut t = b.text.clone(); t.insert(byte(&t, b.cursor), '|'); t }
+    #[test] fn enter_indents() {
+        let (mut b, c) = buf("a.kt", "é\n    fun a() {|}");
+        b.newline(&c);
+        assert_eq!(at(&b), "é\n    fun a() {\n        |\n    }");
+        let (mut b, c) = buf("a.xml", "<a>|</a>");
+        b.newline(&c);
+        assert_eq!(at(&b), "<a>\n    |\n</a>");
+    }
+    #[test] fn comments_toggle() {
+        let (mut b, c) = buf("a.kt", "  x|\n");
+        b.toggle_comment(&c); assert_eq!(b.text, "  // x\n");
+        b.toggle_comment(&c); assert_eq!(b.text, "  x\n");
+    }
+    #[test] fn duplicates() { let (mut b, c) = buf("a.kt", "a\nb|\nc"); b.duplicate_line(&c); assert_eq!(at(&b), "a\nb\nb|\nc"); }
+    #[test] fn accepting_adds_the_import() {
+        let (mut b, c) = buf("a.kt", "package p\n\nval t: TextV|");
+        b.popup = Some(Popup { sel: 0, items: vec![Item { label: "TextView".into(), detail: String::new(), insert: "TextView".into(), import: Some("android.widget.TextView".into()) }] });
+        b.accept(&c);
+        assert_eq!(at(&b), "package p\n\nimport android.widget.TextView\n\nval t: TextView|");
+    }
+    #[test] fn save_refuses_to_overwrite_outside_changes() {
+        let p = std::env::temp_dir().join(format!("fs-save-{}.kt", std::process::id()));
+        std::fs::write(&p, "one").unwrap();
+        let mut b = Buffer::open(&p).unwrap();
+        b.text = "mine".into();
+        std::fs::write(&p, "theirs").unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(b.save(false), Ok(false));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "theirs");
+        assert!(b.conflict);
+        assert_eq!(b.save(true), Ok(true));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine");
+        std::fs::remove_file(p).unwrap();
+    }
+}
