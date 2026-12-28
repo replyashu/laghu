@@ -6,6 +6,7 @@ mod complete;
 mod debug;
 mod design;
 mod editor;
+mod git;
 mod inspect;
 mod layout;
 mod logcat;

@@ -9,6 +9,7 @@ use crate::templates::Template;
 use crate::lsp::{self, Ask, J, Out};
 use crate::inspect::{self, At};
 use crate::design::{self, Edit};
+use crate::git::{self, Commit, Git, Keep};
 use crate::{apk, layout, logcat, preview, profile, sign};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
     Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>), Lsp(&'static str, u64, Option<J>),
-    Inspect(u64, Result<Got, String>), Preview(u64, Result<([usize; 2], Vec<u8>), String>),
+    Inspect(u64, Result<Got, String>), History(u64, Vec<Commit>), Commit(String, String), Preview(u64, Result<([usize; 2], Vec<u8>), String>),
     Cpu(u64, Result<profile::Cpu, String>), Heap(u64, Result<profile::Heap, String>),
 }
 
@@ -33,12 +34,13 @@ pub enum Work {
 pub enum After { Nothing, Preview { module: Module, variant: String, serial: String, method: String, provider: Option<String> }, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug, Profile, Inspect }
+pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, History, Debug, Profile, Inspect }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side { Files, Structure, Git }
 
-#[derive(Default, Clone)]
-pub struct Git { pub branch: String, pub files: Vec<(String, String)>, pub log: Vec<String> }
+/// The Git history: whose it is (a file, or the project), the filter, and the commit that is open.
+#[derive(Default)]
+pub struct History { pub file: Option<PathBuf>, pub commits: Vec<Commit>, pub filter: String, pub open: String, pub detail: String, pub turn: u64 }
 
 pub struct Project { pub root: PathBuf, pub modules: Vec<Module>, pub index: Index, pub indexing: bool, pub git: Option<Git> }
 
@@ -92,6 +94,9 @@ pub enum Dialog {
     AppFile { path: String, text: String, was: String },
     /// One value of a table: its statement up to the value, the rest of it, and the new value.
     Cell { column: String, head: String, tail: String, value: String, null: bool },
+    NewBranch { name: String, from: Option<Commit>, error: String },
+    /// A Git command that is worth a second look.
+    GitAsk { title: String, detail: String, go: String, steps: Vec<Vec<String>>, done: String },
     /// Something that changes the device, shown once more before it happens.
     Confirm { title: String, detail: String, go: String, act: Change },
     /// Edits to look over: file, text before, text after.
@@ -151,7 +156,7 @@ pub struct Designer { pub on: bool, grab: Option<layout::Grab>, draft: Option<(P
 #[derive(Default)]
 pub struct Shown { turn: u64, pub busy: bool, pub method: String, pub picture: Option<egui::TextureHandle>, pub error: String, pub on: String, key: (PathBuf, usize, u64), found: Vec<preview::Preview> }
 pub struct App {
-    pub shown: Shown, pub designer: Designer,
+    pub history: History, pub shown: Shown, pub designer: Designer,
     pub insp: Inspector,
     pub prof: Profiler,
     #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
@@ -186,7 +191,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { history: History::default(), shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -309,20 +314,43 @@ impl App {
         let Some(p) = &self.project else { return };
         let root = p.root.clone();
         self.task(move || {
-            let g = |a: &[&str]| Cmd::new("git", a).cwd(&root).output();
-            let git = g(&["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", "."]).ok().map(|s| Git {
-                branch: g(&["branch", "--show-current"]).unwrap_or_default().trim().into(),
-                files: s.split('\0').filter(|l| l.len() > 3).map(|l| (l[..2].to_string(), l[3..].to_string())).collect(),
-                log: g(&["log", "-20", "--format=%h  %s  (%an, %ar)"]).unwrap_or_default().lines().map(String::from).collect(),
-            });
+            let git = git::read(&root);
             Msg::Git(root, git)
         });
     }
     /// Git prints paths from the repository root, which can sit above the project.
     pub fn git_cmd(&self, args: &[&str]) -> Cmd {
         let root = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
-        let top = Cmd::new("git", &["rev-parse", "--show-toplevel"]).cwd(&root).output().map(|s| PathBuf::from(s.trim())).unwrap_or(root);
-        Cmd::new("git", args).cwd(&top)
+        Cmd::new("git", args).cwd(&git::top(&root))
+    }
+
+    /// Runs Git commands one after the other and stops at the first that fails.
+    pub fn git_do(&mut self, steps: Vec<Vec<String>>, done: String) {
+        // Unsaved text would be left out, or be at odds with the files afterwards.
+        if !self.save_all() { return }
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
+        self.task(move || {
+            let top = git::top(&root);
+            for s in steps {
+                if let Err(e) = git::cmd(&top, &s.iter().map(String::as_str).collect::<Vec<_>>()).output() {
+                    let left = git::read(&root).is_some_and(|g| g.files.iter().any(|f| git::conflicted(&f.0)));
+                    return Msg::Note(if left { "Both sides changed the same lines. Open the files marked as conflict in the Git panel to choose.".into() } else { format!("Git: {}", e.trim()) }, true);
+                }
+            }
+            Msg::Note(done, false)
+        });
+    }
+    /// Shows the history of the project, or of one file.
+    pub fn show_history(&mut self, file: Option<PathBuf>) {
+        self.pane = Some(Pane::History);
+        self.history = History { file: file.clone(), turn: self.history.turn + 1, ..Default::default() };
+        let (Some(root), turn) = (self.project.as_ref().map(|p| p.root.clone()), self.history.turn) else { return };
+        self.task(move || Msg::History(turn, git::log(&root, file.as_deref())));
+    }
+    pub fn show_commit(&mut self, c: &Commit) {
+        (self.history.open, self.history.detail) = (c.hash.clone(), String::new());
+        let (hash, cmd) = (c.hash.clone(), self.git_cmd(&["show", "--stat", "--patch", "--format=commit %H%nAuthor: %an <%ae>%nDate:   %ad%n%n%B", &c.hash]));
+        self.task(move || Msg::Commit(hash, cmd.output().unwrap_or_else(|e| e)));
     }
 
     pub fn open_file(&mut self, p: &Path, at: Option<(usize, usize)>) {
@@ -545,7 +573,11 @@ impl App {
                 Msg::Git(r, g) => if let Some(p) = self.project.as_mut().filter(|p| p.root == r) {
                     if let Some(g) = &g { self.commit_pick.retain(|f| g.files.iter().any(|x| &x.1 == f)) }
                     p.git = g;
+                    // The history may have grown, so read it again if it is on screen.
+                    if self.pane == Some(Pane::History) { let (t, f) = (self.history.turn, self.history.file.clone()); self.task(move || Msg::History(t, git::log(&r, f.as_deref()))) }
                 },
+                Msg::History(t, c) => if t == self.history.turn { self.history.commits = c },
+                Msg::Commit(h, d) => if h == self.history.open { self.history.detail = d },
                 Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
                 Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
                 Msg::Debug(t, e) => if t == self.dbg.turn { self.debug_event(e) },
@@ -769,11 +801,11 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
+            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::History, "History"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
                 let n = if p == Pane::Problems && !self.all_problems().is_empty() { format!("{n} {}", self.all_problems().len()) } else { n.to_string() };
-                if ui.selectable_label(on, n).clicked() { self.pane = if on { None } else { Some(p) } }
+                if ui.selectable_label(on, n).clicked() { self.pane = if on { None } else { Some(p) }; if p == Pane::History && !on { self.show_history(None) } }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(b) = self.buffers.get(self.active) { let (l, c) = b.line_col(); ui.weak(format!("{l}:{c}")); }
@@ -851,6 +883,21 @@ impl App {
                 ui.colored_label(ui.visuals().warn_fg_color, "This file changed on disk.");
                 if ui.button("Load the disk version").clicked() { b.reload() }
                 if ui.button("Keep mine and overwrite").clicked() { if let Err(e) = b.save(true) { self.note = Some((e, true, Instant::now())) } }
+            });
+        }
+        let left = git::conflicts(&b.text);
+        if !left.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let at = b.cursor_byte();
+                // The conflict at the cursor, or the next one.
+                let i = left.iter().position(|c| at < c.all.end).unwrap_or(0);
+                let c = &left[i];
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Conflict {} of {} with {}", i + 1, left.len(), c.name));
+                let ctx = ui.ctx().clone();
+                if ui.button("Show").clicked() { b.show_at(&ctx, c.all.start) }
+                if left.len() > 1 && ui.button("Next").clicked() { b.show_at(&ctx, left[(i + 1) % left.len()].all.start) }
+                ui.separator();
+                for (k, t) in [(Keep::Mine, "Keep current"), (Keep::Theirs, "Keep incoming"), (Keep::Both, "Keep both")] { if ui.button(t).clicked() { let t = git::resolve(&b.text, c, k); b.rewrite(&ctx, t, c.all.start) } }
             });
         }
         let is_layout = self.preview && b.path.parent().and_then(|p| p.file_name()).is_some_and(|d| d.to_string_lossy().starts_with("layout")) && b.path.extension().is_some_and(|e| e == "xml");
@@ -2151,6 +2198,77 @@ mod tests {
             for (i, n) in design::PALETTE.iter().enumerate() { if n.needs.is_empty() { t = design::apply(&t, &Edit::Drop { what: design::What::New(i), parent: 0, before: None, spot: Default::default() }).unwrap().0 } }
             std::fs::write(out, t).unwrap();
         }
+        w.app.buffers.clear();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Branches, a merge with conflicts and the history, in a repository of its own.
+    #[test] fn git_through_the_window() {
+        let root = std::env::temp_dir().join(format!("fs-git-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let g = |a: &[&str]| git::cmd(&root, a).output().unwrap_or_else(|e| panic!("{a:?}: {e}"));
+        g(&["init", "-b", "main"]);
+        for (k, v) in [("user.name", "Ada"), ("user.email", "ada@example.com"), ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")] { g(&["config", k, v]); }
+        let put = |t: &str| std::fs::write(root.join("a.txt"), t).unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "").unwrap();
+        put("one\ntwo\nthree\n"); g(&["add", "-A"]); g(&["commit", "-m", "First"]);
+        g(&["switch", "-c", "topic"]); put("one\nTOPIC\nthree\n"); g(&["commit", "-am", "Topic change"]);
+        g(&["switch", "main"]); put("one\nMAIN\nthree\n"); g(&["commit", "-am", "Main change"]);
+        let mut w = open(&root);
+        w.app.side = Side::Git;
+        w.until("git", |w| w.app.project.as_ref().unwrap().git.as_ref().is_some_and(|g| g.branches.len() == 2));
+        let press = |w: &mut Win, t: &str| { w.frame(vec![]); w.frame(vec![]); let (x, y) = w.find(t); w.click(x, y); w.frame(vec![]) };
+        let git = |w: &Win| w.app.project.as_ref().unwrap().git.clone().unwrap();
+        // A new branch, and back.
+        press(&mut w, "main ▾"); press(&mut w, "New branch…");
+        for bad in ["a b", "-D"] {
+            if let Some(Dialog::NewBranch { name, .. }) = &mut w.app.dialog { *name = bad.into() }
+            press(&mut w, "Create");
+            assert!(w.text.contains("does not allow"), "{}", w.text);
+        }
+        if let Some(Dialog::NewBranch { name, .. }) = &mut w.app.dialog { *name = "side".into() }
+        press(&mut w, "Create");
+        w.until("new branch", |w| git(w).branch == "side");
+        w.app.git_do(vec![vec!["switch".into(), "main".into()]], "Back.".into());
+        w.until("main", |w| git(w).branch == "main");
+        w.app.git_do(vec![vec!["branch".into(), "-d".into(), "--".into(), "side".into()]], "Gone.".into());
+        w.until("deleted", |w| git(w).branches.len() == 2);
+        // A branch with work of its own is not deleted.
+        w.app.git_do(vec![vec!["branch".into(), "-d".into(), "--".into(), "topic".into()]], "Gone.".into());
+        w.until("refused", |w| w.app.note.as_ref().is_some_and(|n| n.0.contains("not fully merged")));
+        // The merge stops at the conflict, which is solved in the editor.
+        w.app.git_do(vec![vec!["merge".into(), "--no-edit".into(), "topic".into()]], "Merged.".into());
+        w.until("conflict", |w| git(w).doing == Some("merge") && w.app.note.as_ref().is_some_and(|n| n.0.contains("same lines")));
+        w.frame(vec![]);
+        assert!(w.text.contains("waiting for 1 conflicted file"), "{}", w.text);
+        press(&mut w, "a.txt");
+        assert!(w.text.contains("Conflict 1 of 1 with topic"), "{}", w.text);
+        press(&mut w, "Mark as solved");
+        assert!(w.app.note.as_ref().unwrap().0.contains("still has conflicts"));
+        press(&mut w, "Keep both");
+        assert_eq!(w.app.buffers[w.app.active].text, "one\nMAIN\nTOPIC\nthree\n");
+        press(&mut w, "Mark as solved");
+        w.until("solved", |w| git(w).files.iter().all(|f| !git::conflicted(&f.0)) && w.text.contains("are solved"));
+        press(&mut w, "Finish merge");
+        w.until("merged", |w| git(w).doing.is_none() && git(w).files.is_empty());
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\nMAIN\nTOPIC\nthree\n");
+        // The history shows it all, and what each commit changed.
+        press(&mut w, "History");
+        w.until("history", |w| w.app.history.commits.len() == 4);
+        w.frame(vec![]);
+        press(&mut w, "Topic change");
+        w.until("commit", |w| w.app.history.detail.contains("+TOPIC"));
+        w.app.show_history(Some(root.join("settings.gradle.kts")));
+        w.until("file history", |w| w.app.history.commits.len() == 1);
+        // Aborting asks first.
+        g(&["switch", "-c", "other", "HEAD~1"]); put("one\nOTHER\nthree\n"); g(&["commit", "-am", "Other"]);
+        w.app.git_do(vec![vec!["merge".into(), "main".into()]], "Merged.".into());
+        w.until("second conflict", |w| git(w).doing == Some("merge"));
+        press(&mut w, "Abort merge…");
+        assert_eq!(git(&w).doing, Some("merge"));
+        press(&mut w, "Abort it");
+        w.until("aborted", |w| git(w).doing.is_none());
         w.app.buffers.clear();
         std::fs::remove_dir_all(&root).unwrap();
     }

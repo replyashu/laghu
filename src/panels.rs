@@ -1,4 +1,5 @@
 //! Side bar, tool panes, palette and dialogs.
+use crate::git::{self, Commit};
 use crate::app::*;
 use crate::debug::{Req, Step, Var};
 use crate::proc::{Cmd, Console};
@@ -23,6 +24,16 @@ fn console(ui: &mut egui::Ui, c: &Console, id: &str) {
             else if l.starts_with("$ ") { t = t.strong() }
             ui.add(egui::Label::new(t).wrap_mode(egui::TextWrapMode::Extend));
         }
+    });
+}
+
+/// A diff with its added and removed lines in colour.
+fn diff_text(ui: &mut egui::Ui, text: &str, id: &str) {
+    let lines: Vec<&str> = text.lines().collect();
+    let h = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show_rows(ui, h, lines.len(), |ui, r| for l in &lines[r] {
+        let c = match l.as_bytes().first() { Some(b'+') => Color32::from_rgb(0x7d, 0xa8, 0x5c), Some(b'-') => ui.visuals().error_fg_color, Some(b'@') => ACCENT, _ => ui.visuals().text_color() };
+        ui.add(egui::Label::new(RichText::new(*l).monospace().color(c)).wrap_mode(egui::TextWrapMode::Extend));
     });
 }
 
@@ -85,6 +96,7 @@ impl App {
                 let into = if is_dir { end.clone() } else { p.parent().unwrap().to_path_buf() };
                 if ui.button("New file…").clicked() { self.dialog = Some(Dialog::NewFile { dir: into.clone(), name: String::new(), folder: false, error: String::new() }) }
                 if ui.button("New folder…").clicked() { self.dialog = Some(Dialog::NewFile { dir: into, name: String::new(), folder: true, error: String::new() }) }
+                if !root_row && p.is_file() && ui.button("Git history").clicked() { self.show_history(Some(p.clone())) }
                 if ui.button("Copy path").clicked() { self.ctx.copy_text(p.display().to_string()) }
                 if p.extension().is_some_and(|e| e == "apk") && ui.button("Analyze APK").clicked() { self.analyze(p.clone()) }
                 if !root_row {
@@ -118,15 +130,50 @@ impl App {
             }
             return;
         };
-        ui.horizontal(|ui| {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        ui.horizontal_wrapped(|ui| {
+            let mut run = None;
+            ui.menu_button(format!("{} ▾", if g.branch.is_empty() { "No branch" } else { &g.branch }), |ui| {
+                if ui.button("New branch…").clicked() { self.dialog = Some(Dialog::NewBranch { name: String::new(), from: None, error: String::new() }); ui.close() }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| for b in &g.branches {
+                    if b.current { ui.strong(format!("{}  {}", b.name, b.track)); continue }
+                    ui.menu_button(format!("{}  {}", b.name, b.track), |ui| {
+                        if ui.button("Switch to it").clicked() {
+                            // A branch of a server gets a local one that follows it, unless that exists.
+                            let short = b.name.split_once('/').map_or("", |x| x.1);
+                            let local = g.branches.iter().any(|l| !l.remote && l.name == short);
+                            let a = if !b.remote { args(&["switch", &b.name]) } else if local { args(&["switch", short]) } else { args(&["switch", "--track", &b.name]) };
+                            run = Some((a, format!("Switched to {}.", if b.remote { short } else { &b.name })));
+                            ui.close()
+                        }
+                        if !g.branch.is_empty() && ui.button(format!("Merge it into {}", g.branch)).clicked() { run = Some((args(&["merge", "--no-edit", &b.name]), format!("Merged {} into {}.", b.name, g.branch))); ui.close() }
+                        if !b.remote && ui.button("Delete…").clicked() {
+                            self.dialog = Some(Dialog::GitAsk { title: format!("Delete the branch {}?", b.name), detail: "Git refuses this if the branch has commits that are not merged.".into(), go: "Delete".into(), steps: vec![args(&["branch", "-d", "--", &b.name])], done: format!("Deleted {}.", b.name) });
+                            ui.close()
+                        }
+                    });
+                });
+            });
+            if let Some((a, done)) = run { self.git_do(vec![a], done) }
             if ui.button("Refresh").clicked() { self.refresh_git() }
             if ui.button("Pull").clicked() { let c = self.git_cmd(&["pull", "--ff-only"]); self.term_run(c) }
-            if ui.button("Push").clicked() { let c = self.git_cmd(&["push"]); self.term_run(c) }
+            if ui.button("Push").clicked() { let c = self.push_cmd(&g); self.term_run(c) }
+            if ui.button("History").clicked() { self.show_history(None) }
         });
+        if let Some(doing) = g.doing {
+            let left = g.files.iter().filter(|f| git::conflicted(&f.0)).count();
+            ui.colored_label(ui.visuals().warn_fg_color, if left > 0 { format!("A {doing} is waiting for {left} conflicted file{}.", if left == 1 { "" } else { "s" }) } else { format!("All conflicts of this {doing} are solved.") });
+            ui.horizontal(|ui| {
+                let a = if doing == "merge" { args(&["commit", "--no-edit"]) } else { args(&[doing, "--continue"]) };
+                if ui.add_enabled(left == 0, egui::Button::new(format!("Finish {doing}"))).on_disabled_hover_text("Solve the conflicts and mark the files as solved first.").clicked() { self.git_do(vec![a], format!("Finished the {doing}.")) }
+                if ui.button(format!("Abort {doing}…")).clicked() { self.dialog = Some(Dialog::GitAsk { title: format!("Abort the {doing}?"), detail: "The files go back to how they were before it. What you have solved so far is lost.".into(), go: "Abort it".into(), steps: vec![args(&[doing, "--abort"])], done: format!("Aborted the {doing}.") }) }
+            });
+        }
         ui.add(egui::TextEdit::multiline(&mut self.commit_msg).hint_text("Commit message").desired_rows(2).desired_width(f32::INFINITY));
-        let ready = !self.commit_pick.is_empty() && !self.commit_msg.trim().is_empty();
+        let ready = g.doing.is_none() && !self.commit_pick.is_empty() && !self.commit_msg.trim().is_empty();
         ui.horizontal(|ui| {
-            if ui.add_enabled(ready, egui::Button::new(format!("Commit {} of {}", self.commit_pick.len(), g.files.len()))).on_disabled_hover_text("Tick some files and write a message.").clicked() && self.save_all() {
+            if ui.add_enabled(ready, egui::Button::new(format!("Commit {} of {}", self.commit_pick.len(), g.files.len()))).on_disabled_hover_text(if g.doing.is_some() { "Finish or abort what is in progress first." } else { "Tick some files and write a message." }).clicked() && self.save_all() {
                 let mut files: Vec<&str> = self.commit_pick.iter().map(String::as_str).collect();
                 files.sort();
                 let msg = self.commit_msg.clone();
@@ -144,20 +191,73 @@ impl App {
                 ui.horizontal(|ui| {
                     let mut on = self.commit_pick.contains(f);
                     if ui.checkbox(&mut on, "").changed() { if on { self.commit_pick.insert(f.clone()); } else { self.commit_pick.remove(f); } }
-                    let (t, c) = match st.trim() { "??" | "A" => ("new", Color32::from_rgb(0x7d, 0xa8, 0x5c)), "D" => ("deleted", ui.visuals().error_fg_color), "UU" => ("conflict", ui.visuals().error_fg_color), _ => ("changed", ui.visuals().warn_fg_color) };
+                    let (t, c) = match st.trim() { _ if git::conflicted(st) => ("conflict", ui.visuals().error_fg_color), "??" | "A" => ("new", Color32::from_rgb(0x7d, 0xa8, 0x5c)), "D" => ("deleted", ui.visuals().error_fg_color), _ => ("changed", ui.visuals().warn_fg_color) };
                     ui.label(RichText::new(t).color(c).small());
                     let short = f.rsplit('/').next().unwrap_or(f);
                     if ui.add(egui::Button::new(short).frame(false)).on_hover_text(f).clicked() {
+                        let full = g.top.join(f);
+                        if git::conflicted(st) && full.is_file() { let at = std::fs::read_to_string(&full).ok().and_then(|t| git::conflicts(&t).first().map(|c| t[..c.all.start].matches('\n').count() + 1)); self.open_file(&full, at.map(|l| (l, 1))); return }
                         let c = if st == "??" { self.git_cmd(&["diff", "--no-index", "--", "/dev/null", f]) } else { self.git_cmd(&["diff", "HEAD", "--", f]) };
                         let f = f.clone();
                         // --no-index exits with 1 when files differ, so both results carry the diff.
                         self.task(move || Msg::Diff(f, c.output().unwrap_or_else(|e| e)));
                     }
+                    if git::conflicted(st) {
+                        let full = g.top.join(f);
+                        if full.is_file() && ui.small_button("Mark as solved").clicked() && self.save_all() {
+                            if std::fs::read_to_string(&full).is_ok_and(|t| !git::conflicts(&t).is_empty()) { self.notify(format!("{short} still has conflicts."), true) }
+                            else { self.git_do(vec![args(&["add", "--", f])], format!("{short} is solved.")) }
+                        }
+                        // One side deleted the file, so there is nothing to merge in it.
+                        if st.contains('D') && ui.small_button("Delete file…").clicked() { self.dialog = Some(Dialog::GitAsk { title: format!("Solve this by deleting {short}?"), detail: f.clone(), go: "Delete".into(), steps: vec![args(&["rm", "-f", "--", f])], done: format!("{short} is deleted.") }) }
+                    }
                 });
             }
-            ui.add_space(8.0);
-            for l in &g.log { ui.weak(l); }
         });
+    }
+    /// The first push of a branch also says where it goes.
+    fn push_cmd(&self, g: &git::Git) -> Cmd {
+        let c = self.git_cmd(&["push"]);
+        let has = Cmd { args: ["rev-parse", "--abbrev-ref", "@{upstream}"].map(String::from).into(), ..c.clone() }.output().is_ok();
+        let remote = Cmd { args: vec!["remote".into()], ..c.clone() }.output().unwrap_or_default();
+        match remote.lines().find(|r| *r == "origin").or(remote.lines().next()) { Some(r) if !has && !g.branch.is_empty() => Cmd { args: ["push", "-u", r, &g.branch].map(String::from).into(), ..c }, _ => c }
+    }
+    fn history_pane(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong(self.history.file.as_ref().map_or("Project".into(), |f| f.file_name().unwrap_or_default().to_string_lossy().to_string()));
+            ui.add(egui::TextEdit::singleline(&mut self.history.filter).hint_text("Filter by message, person or commit").desired_width(260.0));
+            if self.history.file.is_some() && ui.button("Whole project").clicked() { self.show_history(None) }
+            if let Some(p) = self.buffers.get(self.active).map(|b| b.path.clone()).filter(|p| self.history.file.as_ref() != Some(p)) && ui.button("Only the open file").clicked() { self.show_history(Some(p)) }
+        });
+        let q = self.history.filter.to_lowercase();
+        let rows: Vec<Commit> = self.history.commits.iter().filter(|c| q.is_empty() || [&c.subject, &c.who, &c.hash, &c.refs].iter().any(|t| t.to_lowercase().contains(&q))).cloned().collect();
+        egui::Panel::left("commits").resizable(true).default_size(520.0).show(ui, |ui| {
+            if rows.is_empty() { ui.weak("No commits."); }
+            let h = ui.spacing().interact_size.y;
+            egui::ScrollArea::both().id_salt("commits").auto_shrink([false, false]).show_rows(ui, h, rows.len(), |ui, r| for c in &rows[r] {
+                ui.horizontal(|ui| {
+                    let row = ui.selectable_label(self.history.open == c.hash, RichText::new(&c.subject)).on_hover_text(&c.hash);
+                    if row.clicked() { self.show_commit(c) }
+                    let branch = self.project.as_ref().and_then(|p| p.git.as_ref()).map(|g| g.branch.clone()).unwrap_or_default();
+                    row.context_menu(|ui| {
+                        if ui.button("Copy commit id").clicked() { self.ctx.copy_text(c.hash.clone()); ui.close() }
+                        if ui.button("New branch from here…").clicked() { self.dialog = Some(Dialog::NewBranch { name: String::new(), from: Some(c.clone()), error: String::new() }); ui.close() }
+                        for (verb, text, title) in [("cherry-pick", format!("Copy onto {branch}…"), format!("Copy this commit onto {branch}?")), ("revert", format!("Undo on {branch}…"), format!("Add a commit to {branch} that undoes this one?"))] {
+                            if !branch.is_empty() && ui.button(text).clicked() {
+                                let mut a = vec![verb.to_string()];
+                                if verb == "revert" { a.push("--no-edit".into()) }
+                                a.push(c.hash.clone());
+                                self.dialog = Some(Dialog::GitAsk { title, detail: format!("{}  {}", c.short, c.subject), go: "Go ahead".into(), steps: vec![a], done: "Added a commit.".into() });
+                                ui.close()
+                            }
+                        }
+                    });
+                    if !c.refs.is_empty() { ui.label(RichText::new(&c.refs).small().color(ACCENT)); }
+                    ui.weak(format!("{}, {}", c.who, c.when));
+                });
+            });
+        });
+        if self.history.open.is_empty() { ui.weak("Pick a commit to see what it changed. Right-click it for more."); } else { diff_text(ui, &self.history.detail, "commit") }
     }
     #[cfg(unix)]
     fn term_run(&mut self, c: Cmd) { let n = c.line(); self.open_term(c, &n) }
@@ -213,14 +313,10 @@ impl App {
             Pane::Debug => self.debug_pane(ui),
             Pane::Profile => self.profile_pane(ui),
             Pane::Inspect => self.inspect_pane(ui),
+            Pane::History => self.history_pane(ui),
             Pane::Diff => {
                 ui.strong(&self.diff.0);
-                let lines: Vec<&str> = self.diff.1.lines().collect();
-                let h = ui.text_style_height(&egui::TextStyle::Monospace);
-                egui::ScrollArea::both().id_salt("diff").auto_shrink([false, false]).show_rows(ui, h, lines.len(), |ui, r| for l in &lines[r] {
-                    let c = match l.as_bytes().first() { Some(b'+') => Color32::from_rgb(0x7d, 0xa8, 0x5c), Some(b'-') => ui.visuals().error_fg_color, Some(b'@') => ACCENT, _ => ui.visuals().text_color() };
-                    ui.add(egui::Label::new(RichText::new(*l).monospace().color(c)).wrap_mode(egui::TextWrapMode::Extend));
-                });
+                diff_text(ui, &self.diff.1, "diff");
             }
         }
     }
@@ -983,6 +1079,34 @@ impl App {
                             }
                         }
                         if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::NewBranch { name, from, error } => {
+                    ui.heading("New branch");
+                    ui.weak(from.as_ref().map_or("Starts where you are now, and takes your uncommitted changes along.".to_string(), |c| format!("Starts at {}  {}", c.short, c.subject)));
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text("Name, such as fix-login").desired_width(f32::INFINITY));
+                    if name.is_empty() { r.request_focus() }
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() || enter {
+                            let n = name.trim().to_string();
+                            if n.starts_with('-') || Cmd::new("git", &["check-ref-format", "--branch", &n]).output().is_err() { *error = "Git does not allow this name.".into() }
+                            else {
+                                let mut a = vec!["switch".to_string(), "-c".into(), n.clone()];
+                                a.extend(from.as_ref().map(|c| c.hash.clone()));
+                                self.git_do(vec![a], format!("Switched to the new branch {n}."));
+                                keep = false
+                            }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::GitAsk { title, detail, go, steps, done } => {
+                    ui.heading(title.as_str());
+                    ui.label(detail.as_str());
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { keep = false }
+                        if ui.button(go.as_str()).clicked() { self.git_do(steps.clone(), done.clone()); keep = false }
                     });
                 }
                 Dialog::NewFile { dir, name, folder, error } => {
