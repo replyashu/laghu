@@ -18,7 +18,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Area | Included |
 | --- | --- |
 | Projects | Open Gradle projects, modules, build types and flavors. New Compose, Kotlin and Java projects |
-| Editor | Kotlin, Java, XML and Gradle highlighting, completion, auto-import, find and replace, comment toggle, auto-indent |
+| Editor | Kotlin, Java, XML and Gradle highlighting, completion, auto-import, find and replace, comment toggle, auto-indent, folding, several cursors at once, formatting of XML and JSON |
 | Navigation | Go to file, symbol, line and declaration. Find usages (by text), file structure, search and replace in files |
 | Analysis | Optional, with a language server: errors while typing, exact completion with imports, documentation on hover, definitions, usages, rename with a preview, fixes, formatting |
 | Build | Build, bundle, unit tests, lint, dependencies, clean. Errors are listed and underlined in the editor |
@@ -47,6 +47,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 - Refactoring beyond renaming and what a language server offers as a fix
 - Inspecting network requests and background work, a 3D view of layouts, and live updates in the inspectors. Compose screens show their accessible parts, not each composable
 - Previews of WebP, JPEG, shape and selector drawables, plurals and string arrays in the translations, gradients in imported SVG files, and an icon library
+- Formatting Kotlin and Java without a language server
 - Git extras: rebasing, stashing, line authors, and drawing branches as a graph
 - Mouse clicks inside terminal programs, and tabs with a real terminal on Windows, which keeps a simple command runner
 
@@ -68,6 +69,9 @@ Use Ctrl instead of Cmd on Linux and Windows.
 | Ctrl+Space, Alt+Enter | Complete, import or fix at the cursor |
 | Shift+F6 | Rename a symbol everywhere |
 | Cmd+/, Cmd+D | Toggle comment, duplicate line |
+| Cmd+Alt+[, Cmd+Alt+] | Fold and unfold the block at the cursor |
+| Ctrl+G, Ctrl+Shift+G | Select the next or all places with the same text (Alt+J, Alt+Shift+J on Linux and Windows) |
+| Cmd+Alt+Up, Cmd+Alt+Down, Alt+click | Add a cursor. Escape leaves one |
 
 ## Debugging
 
@@ -94,8 +98,8 @@ Signed files go to the module's `release` folder. Passwords are passed to Google
 
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `layout.rs` draws XML layouts and `design.rs` edits them. `git.rs` reads branches, history and conflicts, and `testing.rs` finds tests and reads their results. `res.rs` edits translations and `vector.rs` converts and draws vector pictures. `deps.rs` edits dependencies and the manifest. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor, with `fold.rs`, `carets.rs` for several cursors and `format.rs`. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `layout.rs` draws XML layouts and `design.rs` edits them. `git.rs` reads branches, history and conflicts, and `testing.rs` finds tests and reads their results. `res.rs` edits translations and `vector.rs` converts and draws vector pictures. `deps.rs` edits dependencies and the manifest. `preview.rs` finds and runs Compose previews. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `templates.rs` holds the new-project files and their version numbers.
 
-Three tests need a built sample app, two of them also an emulator, and are skipped by default: `debugs_on_android`, `debugging_through_the_window` and `signing_through_the_window`. Their comments say what to set.
+Some tests need a built sample app, an emulator, a language server or the network, and are skipped by default. They are marked `#[ignore]`, and their comments say what to set.
 
 Gradle's wrapper files in `assets/` are from the Gradle project, under the Apache License 2.0.

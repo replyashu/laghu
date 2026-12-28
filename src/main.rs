@@ -1,12 +1,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod apk;
 mod app;
+mod carets;
 mod classfile;
 mod complete;
 mod debug;
 mod deps;
 mod design;
 mod editor;
+mod fold;
+mod format;
 mod git;
 mod inspect;
 mod layout;

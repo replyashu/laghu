@@ -1,7 +1,8 @@
 //! Application state, background work and the main window.
 use crate::classfile::Library;
 use crate::debug::{self, Break, Ev, Frame, Req, Session, Step, Target, Var};
-use crate::editor::{Buffer, Marks, Theme};
+use crate::editor::{Buffer, Marks, NEXT, Theme};
+use crate::syntax::Lang;
 use crate::proc::{Cmd, Console, Event, Job, JobId};
 use crate::project::{self, Hit, Index, Module, Problem, Symbol};
 use crate::sdk::{self, Device, Package, Tools};
@@ -710,6 +711,8 @@ impl App {
             if hit(Sc::new(M::NONE, Key::F7)) { self.debug(Req::Step(Step::Into)) }
             if hit(Sc::new(M::NONE, Key::F9)) { self.debug(Req::Resume) }
         }
+        let c = ctx.clone();
+        for (k, shut) in [(Key::OpenBracket, true), (Key::CloseBracket, false)] { if free && hit(Sc::new(M::COMMAND | M::ALT, k)) && let Some(b) = self.buffers.get_mut(self.active) { b.fold_at_cursor(&c, shut, false) } }
         if hit(cmd(Key::O)) { self.pick_folder() }
         if hit(cmd(Key::T)) { self.palette(Pal::Symbols) }
         if hit(cmd(Key::L)) { self.palette(Pal::Line) }
@@ -729,7 +732,7 @@ impl App {
     }
 
     fn menu(&mut self, ui: &mut egui::Ui) {
-        let sc = |s: Sc| self.ctx.format_shortcut(&s).replace("OpenBracket", "[");
+        let sc = |s: Sc| self.ctx.format_shortcut(&s).replace("OpenBracket", "[").replace("CloseBracket", "]");
         let item = |ui: &mut egui::Ui, t: &str, s: Option<Sc>| { let mut b = egui::Button::new(t); if let Some(s) = s { b = b.shortcut_text(sc(s)) } ui.add(b).clicked() };
         let has = self.project.is_some();
         let mut act: Option<Box<dyn FnOnce(&mut App)>> = None;
@@ -749,6 +752,18 @@ impl App {
                 if item(ui, "Find in files", Some(cmd_shift(Key::F))) { act = Some(Box::new(|a| a.find_in_files(None, false))) }
                 if item(ui, "Toggle comment", Some(cmd(Key::Slash))) { act = Some(Box::new(|a| { let c = a.ctx.clone(); if let Some(b) = a.buffers.get_mut(a.active) { b.toggle_comment(&c) } })) }
                 if item(ui, "Duplicate line", Some(cmd(Key::D))) { act = Some(Box::new(|a| { let c = a.ctx.clone(); if let Some(b) = a.buffers.get_mut(a.active) { b.duplicate_line(&c) } })) }
+                ui.separator();
+                let on = |f: fn(&mut Buffer, &egui::Context)| -> Option<Box<dyn FnOnce(&mut App)>> { Some(Box::new(move |a: &mut App| { let c = a.ctx.clone(); if let Some(b) = a.buffers.get_mut(a.active) { f(b, &c) } })) };
+                if item(ui, "Select next occurrence", Some(Sc::new(NEXT.0, NEXT.1))) { act = on(|b, c| b.occurrence(c, false)) }
+                if item(ui, "Select all occurrences", Some(Sc::new(NEXT.0 | M::SHIFT, NEXT.1))) { act = on(|b, c| b.occurrence(c, true)) }
+                if item(ui, "Add cursor above", Some(Sc::new(M::COMMAND | M::ALT, Key::ArrowUp))) { act = on(|b, c| b.add_caret(c, false)) }
+                if item(ui, "Add cursor below", Some(Sc::new(M::COMMAND | M::ALT, Key::ArrowDown))) { act = on(|b, c| b.add_caret(c, true)) }
+                ui.separator();
+                if item(ui, "Fold block", Some(Sc::new(M::COMMAND | M::ALT, Key::OpenBracket))) { act = on(|b, c| b.fold_at_cursor(c, true, false)) }
+                if item(ui, "Unfold block", Some(Sc::new(M::COMMAND | M::ALT, Key::CloseBracket))) { act = on(|b, c| b.fold_at_cursor(c, false, false)) }
+                if item(ui, "Fold all", None) { act = on(|b, c| b.fold_at_cursor(c, true, true)) }
+                if item(ui, "Unfold all", None) { act = on(|b, c| b.fold_at_cursor(c, false, true)) }
+                ui.separator();
                 if item(ui, "Import or fix at cursor", Some(Sc::new(M::ALT, Key::Enter))) { act = Some(Box::new(App::fixes)) }
                 if item(ui, "Rename symbol…", Some(Sc::new(M::SHIFT, Key::F6))) { act = Some(Box::new(App::rename_symbol)) }
                 if item(ui, "Format file", None) { act = Some(Box::new(App::format_file)) }
@@ -1529,7 +1544,11 @@ impl App {
     }
     fn usages(&mut self) { if !self.ask_server(Ask::References, "referencesProvider") { let w = self.buffers.get(self.active).map(|b| b.word().to_string()); self.find_in_files(w, true) } }
     fn fixes(&mut self) { if !self.ask_server(Ask::Actions, "codeActionProvider") { self.import_word() } }
-    fn format_file(&mut self) { let Some(p) = self.buffers.get(self.active).map(|b| b.path.clone()) else { return }; if !self.ask_server(Ask::Format(p), "documentFormattingProvider") { self.notify("Formatting needs code analysis. Turn it on under Tools, Code analysis.", true) } }
+    fn format_file(&mut self) {
+        let ctx = self.ctx.clone();
+        if let Some(b) = self.buffers.get_mut(self.active).filter(|b| matches!(b.lang, Lang::Xml | Lang::Json)) { match b.format(&ctx) { Ok(true) => {} Ok(false) => self.notify("Nothing to change.", false), Err(e) => self.notify(e, true) } return }
+        let Some(p) = self.buffers.get(self.active).map(|b| b.path.clone()) else { return }; if !self.ask_server(Ask::Format(p), "documentFormattingProvider") { self.notify("Formatting needs code analysis. Turn it on under Tools, Code analysis.", true) }
+    }
     fn rename_symbol(&mut self) {
         let Some(b) = self.buffers.get(self.active) else { return };
         let can = lang_key(b.lang).and_then(|l| self.lsp.get(l)).is_some_and(|s| s.can("renameProvider"));
@@ -2659,5 +2678,83 @@ mod tests {
     #[test] #[ignore] fn newest_versions_from_the_net() {
         for (id, now) in [("androidx.core:core-ktx", "1.10.0"), ("com.squareup.okhttp3:okhttp", "4.0.0"), ("com.google.guava:guava", "30.0-android")] { let v = deps::latest(id, Some(now)); println!("{id} {v:?}"); assert!(deps::compare(&v.unwrap(), now).is_gt()) }
         assert!(deps::latest("no.such.group.ferro:thing", None).is_err());
+    }
+
+    #[test] fn folding_and_several_cursors_through_the_window() {
+        let root = std::env::temp_dir().join(format!("fs-edit-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")").unwrap();
+        std::fs::write(root.join("app/build.gradle.kts"), "plugins { id(\"com.android.application\") }").unwrap();
+        let f = root.join("app/A.kt");
+        std::fs::write(&f, "fun a() {\n    val x = 1\n    use(x)\n}\nfun b() {\n    max(x)\n}\n").unwrap();
+        let mut w = open(&root);
+        w.app.open_file(&f, Some((1, 1)));
+        for _ in 0..4 { w.frame(vec![]) }
+        let i = w.app.active;
+        let text = |w: &Win| w.app.buffers[i].text.clone();
+        let line = |w: &Win| w.app.buffers[i].line_col();
+        let typed = |w: &mut Win, t: &str| { w.frame(vec![egui::Event::Text(t.into())]); w.frame(vec![]) };
+        let y = |w: &Win, n: &str| w.spots.iter().filter(|s| s.0 == n && s.1.x < 700.0).map(|s| s.1.y).next();
+        let two = M { alt: true, ..M::COMMAND };
+        // Folding: the lines go, the numbers after them stay, and the text is untouched.
+        let before = (y(&w, "4").unwrap(), y(&w, "2").unwrap(), y(&w, "3").unwrap());
+        w.key(Key::OpenBracket, two);
+        w.frame(vec![]);
+        assert!(y(&w, "2").is_none() && y(&w, "3").is_none(), "{}", w.text);
+        assert!((y(&w, "4").unwrap() - before.1).abs() < 1.0, "{:?} {before:?}", y(&w, "4"));
+        assert!(!w.app.buffers[i].dirty());
+        // The arrow keys step over it in both directions.
+        w.key(Key::ArrowDown, M::NONE); w.frame(vec![]);
+        assert_eq!(line(&w), (4, 1));
+        w.key(Key::ArrowUp, M::NONE); w.frame(vec![]);
+        assert_eq!((line(&w), w.app.buffers[i].folds.on.len()), ((1, 1), 1));
+        // An edit above moves the fold, and jumping inside opens it.
+        w.key(Key::Enter, M::NONE); w.frame(vec![]);
+        assert_eq!(w.app.buffers[i].folds.on, [2].into());
+        w.app.buffers[i].goto = Some((3, 5)); w.frame(vec![]); w.frame(vec![]);
+        assert!(w.app.buffers[i].folds.on.is_empty() && y(&w, "3").is_some() && line(&w) == (3, 5));
+        w.app.buffers[i].goto = Some((1, 1)); w.frame(vec![]); w.frame(vec![]);
+        w.key(Key::Delete, M::NONE); w.frame(vec![]);
+        assert_eq!(text(&w), std::fs::read_to_string(&f).unwrap());
+        // Several cursors: the word x, then the next one, then all of them. "max" is not a match.
+        w.app.buffers[i].goto = Some((2, 9)); w.frame(vec![]); w.frame(vec![]);
+        let (m, k) = NEXT;
+        w.key(k, m); w.key(k, m); typed(&mut w, "yy");
+        assert_eq!(text(&w), "fun a() {\n    val yy = 1\n    use(yy)\n}\nfun b() {\n    max(x)\n}\n");
+        w.key(Key::Backspace, M::NONE); w.key(Key::ArrowLeft, M { shift: true, ..M::NONE }); typed(&mut w, "x");
+        w.key(Key::Escape, M::NONE);
+        w.app.buffers[i].goto = Some((2, 9)); w.frame(vec![]); w.frame(vec![]);
+        w.key(k, M { shift: true, ..m }); typed(&mut w, "zoo");
+        assert_eq!(text(&w), "fun a() {\n    val zoo = 1\n    use(zoo)\n}\nfun b() {\n    max(zoo)\n}\n");
+        // One undo takes the typing back, and one cursor is left.
+        w.t += 5.0; w.frame(vec![]);
+        w.key(Key::Z, M::COMMAND); w.frame(vec![]);
+        assert_ne!(text(&w), "fun a() {\n    val zoo = 1\n    use(zoo)\n}\nfun b() {\n    max(zoo)\n}\n");
+        w.app.buffers[i].text = "aa\nbb\ncc\n".into();
+        w.app.buffers[i].goto = Some((1, 1)); w.frame(vec![]); w.frame(vec![]);
+        w.key(Key::ArrowDown, two); w.key(Key::ArrowDown, two); typed(&mut w, "-");
+        assert_eq!(text(&w), "-aa\n-bb\n-cc\n");
+        w.key(Key::Escape, M::NONE); typed(&mut w, "+");
+        assert_eq!(text(&w).matches('+').count(), 1);
+        // Alt and a click adds one, and a plain click leaves one.
+        w.app.buffers[i].text = "aa\nbb\ncc\n".into();
+        w.app.buffers[i].goto = Some((1, 1)); for _ in 0..3 { w.frame(vec![]) }
+        let (n, _) = w.find("aa\nbb\ncc\n");
+        let at = egui::pos2(n, y(&w, "3").unwrap());
+        for pressed in [true, false] { w.frame(vec![egui::Event::PointerMoved(at)]); w.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: M::ALT }]) }
+        typed(&mut w, "!");
+        let t = text(&w);
+        assert!(t.starts_with("!aa\nbb\n") && t.matches('!').count() == 2, "{t}");
+        w.t += 2.0; w.click(at.x, at.y); typed(&mut w, "?");
+        assert_eq!(text(&w).matches('?').count(), 1);
+        // The small arrow beside the line folds as well.
+        w.app.buffers[i].text = "fun a() {\n    val x = 1\n}\n".into();
+        for _ in 0..3 { w.frame(vec![]) }
+        let one = w.spots.iter().find(|s| s.0 == "1" && s.1.x < 700.0).unwrap().1;
+        w.click(one.x + 14.0, one.y); w.frame(vec![]);
+        assert!(y(&w, "2").is_none() && w.text.contains('…'), "{}", w.text);
+        assert!(w.app.dbg.breaks.values().all(|b| b.is_empty()));
+        w.app.buffers.clear();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
