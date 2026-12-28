@@ -15,6 +15,8 @@ mod panels;
 mod preview;
 mod proc;
 mod profile;
+mod res;
+mod vector;
 mod project;
 mod sdk;
 mod sign;

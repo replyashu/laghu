@@ -10,7 +10,7 @@ use crate::lsp::{self, Ask, J, Out};
 use crate::inspect::{self, At};
 use crate::design::{self, Edit};
 use crate::git::{self, Commit, Git, Keep};
-use crate::{apk, layout, logcat, preview, profile, sign, testing};
+use crate::{apk, layout, logcat, preview, profile, res, sign, testing, vector};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -34,10 +34,18 @@ pub enum Work {
 pub enum After { Nothing, Tests { run: testing::Run, since: std::time::SystemTime }, Preview { module: Module, variant: String, serial: String, method: String, provider: Option<String> }, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, History, Tests, Debug, Profile, Inspect }
+pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, History, Tests, Resources, Debug, Profile, Inspect }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side { Files, Structure, Git }
 
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Kind { #[default] Strings, Pictures, Colors }
+/// The Resources panel. `draft` is a string being typed: key, language, text.
+#[derive(Default)]
+pub struct Resources {
+    pub kind: Kind, pub table: res::Table, pub draft: Option<(String, usize, String)>, pub filter: String, pub missing: bool, pub key: String, pub value: String, pub lang: String,
+    pub pictures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+}
 /// The last test run and what came of it.
 #[derive(Default)]
 pub struct Tests { pub run: Option<testing::Run>, pub cases: Vec<testing::Case>, pub open: Option<usize>, pub failed: bool }
@@ -97,6 +105,9 @@ pub enum Dialog {
     AppFile { path: String, text: String, was: String },
     /// One value of a table: its statement up to the value, the rest of it, and the new value.
     Cell { column: String, head: String, tail: String, value: String, null: bool },
+    DeleteString(String),
+    /// An SVG file on its way into the project: what it holds, what is lost, name, size in dp, and its picture.
+    Vector { v: vector::Vector, left: Vec<&'static str>, name: String, size: [f32; 2], picture: egui::TextureHandle, error: String },
     NewBranch { name: String, from: Option<Commit>, error: String },
     /// A Git command that is worth a second look.
     GitAsk { title: String, detail: String, go: String, steps: Vec<Vec<String>>, done: String },
@@ -159,7 +170,7 @@ pub struct Designer { pub on: bool, grab: Option<layout::Grab>, draft: Option<(P
 #[derive(Default)]
 pub struct Shown { turn: u64, pub busy: bool, pub method: String, pub picture: Option<egui::TextureHandle>, pub error: String, pub on: String, key: (PathBuf, usize, u64), found: Vec<preview::Preview> }
 pub struct App {
-    pub tests: Tests, pub history: History, pub shown: Shown, pub designer: Designer,
+    pub res: Resources, pub tests: Tests, pub history: History, pub shown: Shown, pub designer: Designer,
     pub insp: Inspector,
     pub prof: Profiler,
     #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
@@ -194,7 +205,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { tests: Tests::default(), history: History::default(), shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { res: Resources::default(), tests: Tests::default(), history: History::default(), shown: Shown::default(), designer: Designer::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -775,6 +786,7 @@ impl App {
             }));
             ui.menu_button("Tools", |ui| {
                 if item(ui, "Devices", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Devices))) }
+                if ui.add_enabled_ui(self.project.is_some(), |ui| item(ui, "Import SVG as a drawable…", None)).inner { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() { a.import_vector(&f) })) }
                 if item(ui, "SDK packages", None) { act = Some(Box::new(|a| a.pane = Some(Pane::Sdk))) }
                 if item(ui, "Code analysis…", None) { act = Some(Box::new(|a| a.dialog = Some(Dialog::Servers))) }
                 if item(ui, "Analyze an APK…", None) { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("APK", &["apk"]).pick_file() { a.analyze(f) })) }
@@ -818,11 +830,11 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Tests, "Tests"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::History, "History"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
+            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Tests, "Tests"), (Pane::Resources, "Resources"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::History, "History"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
                 let n = if p == Pane::Problems && !self.all_problems().is_empty() { format!("{n} {}", self.all_problems().len()) } else { n.to_string() };
-                if ui.selectable_label(on, n).clicked() { self.pane = if on { None } else { Some(p) }; if p == Pane::History && !on { self.show_history(None) } }
+                if ui.selectable_label(on, n).clicked() { self.pane = if on { None } else { Some(p) }; if p == Pane::History && !on { self.show_history(None) } if p == Pane::Resources && !on { self.load_strings() } }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(b) = self.buffers.get(self.active) { let (l, c) = b.line_col(); ui.weak(format!("{l}:{c}")); }
@@ -1034,6 +1046,77 @@ impl App {
         let s = p.index.symbols.iter().find(|s| s.name == m && (s.container.ends_with(c) || s.file.file_stem().is_some_and(|f| f == c || c.strip_suffix("Kt").is_some_and(|c| f == c))));
         match s.map(|s| (s.file.clone(), s.line)) { Some((f, l)) => self.open_file(&f, Some((l, 1))), None => self.notify(format!("{name} is not in this project's source."), false) }
     }
+}
+
+// ---- Resources ----
+impl App {
+    pub fn res_dir(&self) -> Option<PathBuf> { Some(self.current_module()?.dir.join("src/main/res")) }
+    pub fn load_strings(&mut self) {
+        if let Some(d) = self.res_dir() { self.res.table = res::table(&d) }
+        self.res.pictures.clear();
+    }
+    /// Sets or removes a string in one language, in the file that has it already or in `strings.xml`.
+    pub fn set_string(&mut self, key: &str, lang: usize, value: Option<&str>) -> bool {
+        let t = &self.res.table;
+        let Some(l) = t.langs.get(lang) else { return false };
+        let had = t.rows.iter().find(|r| r.key == key).and_then(|r| r.cells.get(lang)?.as_ref()).map(|c| c.1.clone());
+        let file = had.unwrap_or_else(|| t.dir.join(if l.is_empty() { "values".into() } else { format!("values-{l}") }).join("strings.xml"));
+        let open = self.buffers.iter().position(|b| b.path == file);
+        let old = match open { Some(i) => self.buffers[i].text.clone(), None => match std::fs::read_to_string(&file) { Ok(t) => t, Err(_) if !file.exists() => String::new(), Err(e) => { self.notify(format!("Could not read {}: {e}", file.display()), true); return false } } };
+        let done = res::set(&old, key, value).and_then(|new| match open {
+            Some(i) => {
+                // An open file changes in the editor, so that it can be undone there. Other unsaved edits in it stay unsaved.
+                let clean = !self.buffers[i].dirty();
+                let at = self.buffers[i].cursor_byte().min(new.len());
+                let at = (0..=at).rev().find(|i| new.is_char_boundary(*i)).unwrap_or(0);
+                self.buffers[i].rewrite(&self.ctx, new, at);
+                if clean { self.buffers[i].save(false).map(|_| ()) } else { Ok(()) }
+            }
+            None => std::fs::create_dir_all(file.parent().unwrap()).and_then(|_| std::fs::write(&file, new)).map_err(|e| format!("Could not save {}: {e}", file.display())),
+        });
+        match done { Ok(()) => { self.load_strings(); self.reindex(); self.refresh_git(); true } Err(e) => { self.notify(e, true); false } }
+    }
+    pub fn import_vector(&mut self, from: &Path) {
+        let v = std::fs::read_to_string(from).map_err(|e| e.to_string()).and_then(|t| vector::svg(&t));
+        match v {
+            Ok((v, left)) => {
+                let mut name: String = from.file_stem().unwrap_or_default().to_string_lossy().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                if res::name_error(&name, true).is_some() { name.insert_str(0, "ic_") }
+                let (size, rgba) = vector::draw(&v, 192);
+                let picture = self.ctx.load_texture("vector", egui::ColorImage::from_rgba_unmultiplied(size, &rgba), egui::TextureOptions::LINEAR);
+                // Icons are 24 dp, and other sizes are kept if they are sensible.
+                let big = v.size[0].max(v.size[1]);
+                let size = if (8.0..=400.0).contains(&big) { v.size } else { v.size.map(|s| (s / big * 24.0).max(1.0)) };
+                self.dialog = Some(Dialog::Vector { v, left, name, size, picture, error: String::new() });
+            }
+            Err(e) => self.notify(e, true),
+        }
+    }
+    /// The picture of a drawable. None if it is of a kind that is not drawn here.
+    pub fn picture(&mut self, f: &Path) -> Option<egui::TextureHandle> {
+        if let Some(p) = self.res.pictures.get(f) { return p.clone() }
+        let img = match f.extension().and_then(|e| e.to_str()) {
+            Some("png") => png_image(f),
+            Some("xml") => std::fs::read_to_string(f).ok().and_then(|t| vector::read(&t, &self.project.as_ref()?.index.resources)).map(|v| { let (s, b) = vector::draw(&v, 96); egui::ColorImage::from_rgba_unmultiplied(s, &b) }),
+            _ => None,
+        };
+        let t = img.map(|i| self.ctx.load_texture(f.display().to_string(), i, egui::TextureOptions::LINEAR));
+        self.res.pictures.insert(f.into(), t.clone());
+        t
+    }
+}
+/// Reads a PNG file and makes it small enough for a list.
+fn png_image(f: &Path) -> Option<egui::ColorImage> {
+    let mut d = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(f).ok()?));
+    d.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut r = d.read_info().ok()?;
+    let mut buf = vec![0; r.output_buffer_size().filter(|n| *n < 100_000_000)?];
+    let i = r.next_frame(&mut buf).ok()?;
+    let n = i.color_type.samples();
+    let (w, h) = (i.width as usize, i.height as usize);
+    let step = w.max(h).div_ceil(192).max(1);
+    let px = (0..h).step_by(step).flat_map(|y| (0..w).step_by(step).map(move |x| (x, y))).map(|(x, y)| { let p = &buf[y * i.line_size + x * n..][..n]; if n == 2 { egui::Color32::from_rgba_unmultiplied(p[0], p[0], p[0], p[1]) } else { egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]) } }).collect();
+    Some(egui::ColorImage::new([w.div_ceil(step), h.div_ceil(step)], px))
 }
 
 // ---- Tests ----
@@ -2371,5 +2454,81 @@ mod tests {
         // Gradle downloads the runner for this when it is first used, which a test should not do.
         if w.app.build.lines.iter().any(|l| l.contains("unified-test-platform")) { println!("SKIPPED the device test: its runner is not on this computer"); return }
         assert_eq!(got(&w), [("name".to_string(), Passed)], "{}", w.app.build.lines.join("\n"));
+    }
+
+    /// Translates a string, adds and deletes one, and imports an SVG file, in a project of its own.
+    #[test] fn resources_through_the_window() {
+        let root = std::env::temp_dir().join(format!("fs-resources-{}", std::process::id()));
+        let dir = root.join("app/src/main/res");
+        std::fs::create_dir_all(dir.join("values")).unwrap();
+        std::fs::create_dir_all(dir.join("mipmap-hdpi")).unwrap();
+        std::fs::write(root.join("settings.gradle.kts"), "include(\":app\")").unwrap();
+        std::fs::write(root.join("app/build.gradle.kts"), "plugins { id(\"com.android.application\") }").unwrap();
+        std::fs::write(dir.join("values/strings.xml"), "<resources>\n    <string name=\"hello\">Hello</string>\n    <string name=\"bye\">Bye</string>\n</resources>\n").unwrap();
+        std::fs::write(dir.join("values/colors.xml"), "<resources>\n    <color name=\"brand\">#ff8800</color>\n</resources>\n").unwrap();
+        let mut png = vec![];
+        { let mut e = png::Encoder::new(&mut png, 300, 150); e.set_color(png::ColorType::Rgb); e.write_header().unwrap().write_image_data(&[200u8; 300 * 150 * 3]).unwrap(); }
+        std::fs::write(dir.join("mipmap-hdpi/logo.png"), png).unwrap();
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        let mut w = open(&root);
+        w.until("index", |w| w.app.project.as_ref().unwrap().index.resources.contains_key("@color/brand"));
+        let press = |w: &mut Win, t: &str| { w.frame(vec![]); w.frame(vec![]); let (x, y) = w.find(t); w.click(x, y); for _ in 0..3 { w.frame(vec![]) } };
+        press(&mut w, "Resources");
+        assert!(w.text.contains("2 strings") && w.text.contains("hello"), "{}", w.text);
+        press(&mut w, "Add language");
+        w.app.res.lang = "de".into();
+        press(&mut w, "Add");
+        assert_eq!((read("values-de/strings.xml").as_str(), w.app.res.table.langs.len()), ("<resources>\n</resources>\n", 2));
+        assert!(w.text.contains("de  (2 missing)"), "{}", w.text);
+        // Typed in the last empty field, and saved by clicking elsewhere.
+        press(&mut w, "Missing");
+        w.frame(vec![egui::Event::Text("Hall' & Tag".into())]);
+        assert!(!read("values-de/strings.xml").contains("Hall"), "not before the field is left");
+        press(&mut w, "Translations");
+        assert_eq!(read("values-de/strings.xml"), "<resources>\n    <string name=\"bye\">Hall\\' &amp; Tag</string>\n</resources>\n");
+        // Escape takes it back.
+        press(&mut w, "Missing");
+        w.frame(vec![egui::Event::Text("nope".into())]);
+        w.key(Key::Escape, M::NONE);
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(!read("values-de/strings.xml").contains("nope") && w.app.res.draft.is_none());
+        // A file with unsaved edits is changed in the editor only.
+        w.app.open_file(&dir.join("values/strings.xml"), None);
+        let i = w.app.active;
+        w.app.buffers[i].text.insert_str(0, "<!-- mine -->\n");
+        assert!(w.app.set_string("bye", 0, Some("See you")));
+        assert!(w.app.buffers[i].text.contains("mine") && w.app.buffers[i].text.contains("See you") && !read("values/strings.xml").contains("See you"));
+        assert!(w.app.save_all());
+        // Deleting asks, and covers all languages.
+        w.app.dialog = Some(Dialog::DeleteString("bye".into()));
+        press(&mut w, "Delete");
+        assert!(!read("values/strings.xml").contains("bye") && !read("values-de/strings.xml").contains("bye") && read("values/strings.xml").contains("hello"));
+        // An SVG file.
+        let svg = root.join("My Star.svg");
+        std::fs::write(&svg, include_str!("../assets/test.svg")).unwrap();
+        w.app.import_vector(&svg);
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(w.text.contains("Not taken over: Gradients"), "{}", w.text);
+        if let Some(Dialog::Vector { name, .. }) = &mut w.app.dialog { assert_eq!(name, "my_star"); *name = "Bad".into() }
+        press(&mut w, "Import");
+        assert!(w.text.contains("small letters"), "{}", w.text);
+        if let Some(Dialog::Vector { name, .. }) = &mut w.app.dialog { *name = "my_star".into() }
+        press(&mut w, "Import");
+        assert!(w.app.dialog.is_none() && read("drawable/my_star.xml").starts_with("<vector"));
+        if let Ok(out) = std::env::var("FS_VECTOR") { std::fs::write(out, read("drawable/my_star.xml")).unwrap() }
+        w.app.import_vector(&svg);
+        press(&mut w, "Import");
+        assert!(w.text.contains("exists already"));
+        w.app.dialog = None;
+        // Pictures and colours.
+        w.until("index", |w| w.app.project.as_ref().unwrap().index.files.iter().any(|f| f.ends_with("my_star.xml")));
+        press(&mut w, "Pictures");
+        assert!(w.text.contains("logo") && w.text.contains("my_star"), "{}", w.text);
+        assert_eq!(w.app.res.pictures.values().filter(|p| p.is_some()).count(), 2);
+        press(&mut w, "Colors");
+        press(&mut w, "brand");
+        assert_eq!((w.app.buffers[w.app.active].name(), w.app.buffers[w.app.active].line_col().0), ("colors.xml".into(), 2));
+        w.app.buffers.clear();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -11,6 +11,8 @@ rfd = "0.15"
 roxmltree = "0.20"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 regex = "1"
+# Already part of the window library.
+png = "0.18"
 vt100 = "0.18"
 
 [target.'cfg(unix)'.dependencies]

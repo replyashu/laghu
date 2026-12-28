@@ -222,6 +222,142 @@ impl App {
         let remote = Cmd { args: vec!["remote".into()], ..c.clone() }.output().unwrap_or_default();
         match remote.lines().find(|r| *r == "origin").or(remote.lines().next()) { Some(r) if !has && !g.branch.is_empty() => Cmd { args: ["push", "-u", r, &g.branch].map(String::from).into(), ..c }, _ => c }
     }
+    fn resources_pane(&mut self, ui: &mut egui::Ui) {
+        use crate::app::Kind;
+        let Some(dir) = self.res_dir() else { ui.weak("Open a project first."); return };
+        if self.res.table.dir != dir { self.load_strings() }
+        ui.horizontal(|ui| {
+            for (k, t) in [(Kind::Strings, "Translations"), (Kind::Pictures, "Pictures"), (Kind::Colors, "Colors")] { ui.selectable_value(&mut self.res.kind, k, t); }
+            ui.separator();
+            ui.add(egui::TextEdit::singleline(&mut self.res.filter).hint_text("Filter").desired_width(140.0));
+            if ui.button("Refresh").clicked() { self.load_strings() }
+            if self.res.kind == Kind::Pictures && ui.button("Import SVG…").clicked() && let Some(f) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() { self.import_vector(&f) }
+            if self.res.kind == Kind::Strings {
+                ui.checkbox(&mut self.res.missing, "Only missing");
+                ui.menu_button("Add language", |ui| {
+                    ui.label("Language code, such as de, pt-rBR or b+sr+Latn");
+                    let r = ui.text_edit_singleline(&mut self.res.lang);
+                    let l = self.res.lang.trim().to_string();
+                    let ok = crate::res::language(&l) && !self.res.table.langs.contains(&l);
+                    if ui.add_enabled(ok, egui::Button::new("Add")).clicked() || (ok && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        let d = dir.join(format!("values-{l}"));
+                        let f = d.join("strings.xml");
+                        // The folder can be there already with other values in it.
+                        let made = std::fs::create_dir_all(&d).and_then(|_| if f.exists() { Ok(()) } else { std::fs::write(&f, "<resources>\n</resources>\n") });
+                        match made { Ok(()) => { self.res.lang.clear(); self.load_strings(); self.refresh_git() } Err(e) => self.notify(e.to_string(), true) }
+                        ui.close()
+                    }
+                });
+            }
+        });
+        let q = self.res.filter.to_lowercase();
+        match self.res.kind {
+            Kind::Strings => self.strings_view(ui, &q),
+            Kind::Pictures => {
+                let Some(p) = &self.project else { return };
+                // One entry per name, with the sharpest of its versions.
+                let mut all: std::collections::BTreeMap<(String, String), Vec<PathBuf>> = Default::default();
+                for f in p.index.files.iter().filter(|f| f.starts_with(&dir)) {
+                    let folder = f.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy().to_string();
+                    let kind = folder.split('-').next().unwrap_or("").to_string();
+                    let name = f.file_name().unwrap_or_default().to_string_lossy().split('.').next().unwrap_or("").to_string();
+                    if matches!(kind.as_str(), "drawable" | "mipmap") && !name.is_empty() && name.to_lowercase().contains(&q) { all.entry((name, kind)).or_default().push(f.clone()) }
+                }
+                if all.is_empty() { ui.weak("No pictures."); }
+                let all: Vec<_> = all.into_iter().collect();
+                let cols = ((ui.available_width() / 128.0) as usize).max(1);
+                egui::ScrollArea::vertical().id_salt("pictures").auto_shrink([false, false]).show_rows(ui, 104.0, all.len().div_ceil(cols), |ui, r| for row in r {
+                    ui.horizontal(|ui| for ((name, kind), files) in all.iter().skip(row * cols).take(cols) {
+                        let best = files.iter().find(|f| f.extension().is_some_and(|e| e == "xml") && self.picture(f).is_some()).or(files.iter().max_by_key(|f| f.metadata().map_or(0, |m| m.len()))).unwrap().clone();
+                        let pic = self.picture(&best);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(120.0, 100.0), egui::Sense::click());
+                        if resp.hovered() { ui.painter().rect_filled(rect, 4, ui.visuals().widgets.hovered.bg_fill); }
+                        let area = egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 38.0), egui::Vec2::splat(64.0));
+                        match pic {
+                            Some(t) => { let z = t.resolution_vec2(); let z = z * (64.0 / z.max_elem()); ui.painter().image(t.id(), egui::Rect::from_center_size(area.center(), z), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE); }
+                            None => { ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, best.extension().unwrap_or_default().to_string_lossy(), egui::FontId::proportional(13.0), ui.visuals().weak_text_color()); }
+                        }
+                        let short: String = if name.chars().count() > 17 { name.chars().take(16).chain(['…']).collect() } else { name.clone() };
+                        ui.painter().text(rect.center_bottom() - egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(12.0), ui.visuals().text_color());
+                        let full = format!("@{kind}/{name}");
+                        resp.context_menu(|ui| {
+                            for t in [full.clone(), format!("R.{kind}.{name}")] { if ui.button(format!("Copy {t}")).clicked() { self.ctx.copy_text(t); ui.close() } }
+                            if best.extension().is_some_and(|e| e == "xml") && ui.button("Open").clicked() { self.open_file(&best, None); ui.close() }
+                        });
+                        if resp.on_hover_text(format!("{full}\n{}", files.iter().map(|f| f.strip_prefix(&dir).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join("\n"))).clicked() && best.extension().is_some_and(|e| e == "xml") { self.open_file(&best, None) }
+                    });
+                });
+            }
+            Kind::Colors => {
+                let Some(p) = &self.project else { return };
+                let mut v: Vec<(String, String)> = p.index.resources.iter().filter(|(k, _)| k.starts_with("@color/") && k.to_lowercase().contains(&q)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                v.sort();
+                if v.is_empty() { ui.weak("No colors."); }
+                let mut go = None;
+                let h = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().id_salt("colors").auto_shrink([false, false]).show_rows(ui, h, v.len(), |ui, r| for (k, x) in &v[r] {
+                    ui.horizontal(|ui| {
+                        // A colour can be the name of another one.
+                        let mut c = x;
+                        for _ in 0..8 { match p.index.resources.get(c) { Some(n) => c = n, None => break } }
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 16.0), egui::Sense::hover());
+                        if let Some(c) = crate::layout::color(c) { ui.painter().rect_filled(rect, 3, c); }
+                        ui.painter().rect_stroke(rect, 3, egui::Stroke::new(1.0, ui.visuals().weak_text_color()), egui::StrokeKind::Inside);
+                        if ui.add(egui::Button::new(&k[7..]).frame(false)).on_hover_text("Open").clicked() { go = p.index.symbols.iter().find(|s| s.name == k[7..] && s.container == "R.color").map(|s| (s.file.clone(), s.line)) }
+                        ui.weak(x);
+                        if ui.small_button("Copy name").clicked() { self.ctx.copy_text(k.clone()) }
+                    });
+                });
+                if let Some((f, l)) = go { self.open_file(&f, Some((l, 1))) }
+            }
+        }
+    }
+    fn strings_view(&mut self, ui: &mut egui::Ui, q: &str) {
+        const W: f32 = 230.0;
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.res.key).hint_text("Name of a new string").desired_width(180.0));
+            ui.add(egui::TextEdit::singleline(&mut self.res.value).hint_text("Its text").desired_width(260.0));
+            let k = self.res.key.trim().to_string();
+            let bad = if self.res.table.rows.iter().any(|r| r.key == k) { Some("This name is already used.") } else { crate::res::name_error(&k, false) };
+            if ui.add_enabled(bad.is_none(), egui::Button::new("Add string")).on_disabled_hover_text(bad.unwrap_or("")).clicked() { let v = self.res.value.clone(); if self.set_string(&k, 0, Some(&v)) { (self.res.key, self.res.value) = Default::default() } }
+        });
+        let t = self.res.table.clone();
+        let rows: Vec<&crate::res::Row> = t.rows.iter().filter(|r| (q.is_empty() || r.key.to_lowercase().contains(q) || r.cells.iter().flatten().any(|c| c.0.to_lowercase().contains(q))) && (!self.res.missing || (!r.fixed && r.cells.iter().any(|c| c.is_none())))).collect();
+        let mut typing = false;
+        let mut drop = None;
+        egui::ScrollArea::horizontal().id_salt("languages").auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized([W, 18.0], egui::Label::new(RichText::new(format!("{} strings", rows.len())).weak()));
+                for (i, l) in t.langs.iter().enumerate() {
+                    let left = t.rows.iter().filter(|r| !r.fixed && r.cells[i].is_none()).count();
+                    ui.add_sized([W, 18.0], egui::Label::new(RichText::new(format!("{}{}", if l.is_empty() { "Default" } else { l }, if left > 0 { format!("  ({left} missing)") } else { String::new() })).strong()));
+                }
+            });
+            egui::ScrollArea::vertical().id_salt("strings").auto_shrink([false, false]).show_rows(ui, 22.0, rows.len(), |ui, r| for row in &rows[r] {
+                ui.horizontal(|ui| {
+                    ui.add_sized([W - 28.0, 20.0], egui::Label::new(&row.key).truncate()).on_hover_text(if row.fixed { format!("{} is marked as not to be translated", row.key) } else { row.key.clone() });
+                    if ui.small_button("×").on_hover_text("Delete this string").clicked() { drop = Some(row.key.clone()) }
+                    for (i, c) in row.cells.iter().enumerate() {
+                        let old = c.as_ref().map_or("", |c| &c.0);
+                        let mine = self.res.draft.as_ref().is_some_and(|d| d.0 == row.key && d.1 == i);
+                        let mut now = if mine { self.res.draft.as_ref().unwrap().2.clone() } else { old.to_string() };
+                        let hint = if c.is_none() && !row.fixed { "Missing" } else { "" };
+                        let e = ui.add_sized([W, 20.0], egui::TextEdit::singleline(&mut now).id_salt(("string", &row.key, i)).hint_text(RichText::new(hint).color(ui.visuals().warn_fg_color)));
+                        if e.changed() { self.res.draft = Some((row.key.clone(), i, now)) }
+                        if e.has_focus() && self.res.draft.as_ref().is_some_and(|d| d.0 == row.key && d.1 == i) { typing = true }
+                    }
+                });
+            });
+        });
+        // Leaving a field saves it, also when it has scrolled away. Escape takes the old text back.
+        if !typing && let Some((key, lang, text)) = self.res.draft.take() && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let old = t.rows.iter().find(|r| r.key == key).and_then(|r| r.cells.get(lang)?.as_ref()).map(|c| c.0.clone());
+            // An emptied translation goes back to the default text. The default itself may be empty.
+            let new = if text.is_empty() && lang > 0 { None } else { Some(text.as_str()) };
+            if old.as_deref() != new { self.set_string(&key, lang, new); }
+        }
+        if let Some(k) = drop { self.dialog = Some(Dialog::DeleteString(k)) }
+    }
     fn tests_pane(&mut self, ui: &mut egui::Ui) {
         use crate::testing::State;
         let count = |s| self.tests.cases.iter().filter(|c| c.state == s).count();
@@ -357,6 +493,7 @@ impl App {
             Pane::Inspect => self.inspect_pane(ui),
             Pane::History => self.history_pane(ui),
             Pane::Tests => self.tests_pane(ui),
+            Pane::Resources => self.resources_pane(ui),
             Pane::Diff => {
                 ui.strong(&self.diff.0);
                 diff_text(ui, &self.diff.1, "diff");
@@ -1120,6 +1257,47 @@ impl App {
                                     Err(e) => *error = e,
                                 }
                             }
+                        }
+                        if ui.button("Cancel").clicked() { keep = false }
+                    });
+                }
+                Dialog::DeleteString(key) => {
+                    ui.heading(format!("Delete the string {key}?"));
+                    ui.label("It is removed in all languages. Code and layouts that use it no longer build.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { keep = false }
+                        if ui.button("Delete").clicked() {
+                            let langs: Vec<usize> = self.res.table.rows.iter().find(|r| r.key == *key).map_or(vec![], |r| (0..r.cells.len()).filter(|i| r.cells[*i].is_some()).collect());
+                            for l in langs { if !self.set_string(key, l, None) { break } }
+                            keep = false
+                        }
+                    });
+                }
+                Dialog::Vector { v, left, name, size, picture, error } => {
+                    ui.heading("Import a vector drawable");
+                    ui.horizontal(|ui| {
+                        let z = picture.resolution_vec2();
+                        ui.add(egui::Image::new(&*picture).fit_to_exact_size(z * (96.0 / z.max_elem())));
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| { ui.label("Name"); ui.text_edit_singleline(name); });
+                            ui.horizontal(|ui| {
+                                ui.label("Width");
+                                let shape = v.view[1] / v.view[0];
+                                if ui.add(egui::DragValue::new(&mut size[0]).range(1.0..=2000.0).suffix(" dp")).changed() { size[1] = size[0] * shape }
+                                ui.weak(format!("Height {:.0} dp", size[1]));
+                            });
+                        });
+                    });
+                    if !left.is_empty() { ui.colored_label(ui.visuals().warn_fg_color, format!("Not taken over: {}.", left.join("; "))); }
+                    if !error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Import").clicked() || enter {
+                            let dir = self.res_dir().unwrap_or_default();
+                            let used = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|d| d.file_name().to_string_lossy().starts_with("drawable")).flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten()).any(|f| f.file_name().to_string_lossy().split('.').next() == Some(name.trim()));
+                            let to = dir.join("drawable").join(format!("{}.xml", name.trim()));
+                            let done = if let Some(e) = crate::res::name_error(name.trim(), true) { Err(e.to_string()) } else if used { Err("A drawable with this name exists already.".into()) }
+                                else { std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&to, crate::vector::drawable(v, *size))).map_err(|e| e.to_string()) };
+                            match done { Ok(()) => { keep = false; self.reindex(); self.refresh_git(); self.open_file(&to, None); self.notify(format!("Added @drawable/{}.", name.trim()), false) } Err(e) => *error = e }
                         }
                         if ui.button("Cancel").clicked() { keep = false }
                     });
