@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 pub struct At { pub adb: PathBuf, pub serial: String, pub app: String }
 
 /// Quotes one word for the device's shell.
-fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+pub fn q(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 impl At {
-    fn sh(&self, line: &str, input: &[u8]) -> Result<Vec<u8>, String> { sdk::adb(&self.adb, &self.serial, &["shell", line]).bytes(input) }
+    pub fn sh(&self, line: &str, input: &[u8]) -> Result<Vec<u8>, String> { sdk::adb(&self.adb, &self.serial, &["shell", line]).bytes(input) }
     /// Runs a program as the app, in its data folder.
     fn run(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
         let line = std::iter::once(format!("run-as {}", q(&self.app))).chain(args.iter().map(|a| q(a))).collect::<Vec<_>>().join(" ");
@@ -51,7 +51,7 @@ pub fn hit(v: &View, x: i32, y: i32) -> Option<Vec<usize>> {
 pub fn view<'a>(v: &'a View, path: &[usize]) -> Option<&'a View> { path.iter().try_fold(v, |v, i| v.kids.get(*i)) }
 
 /// The raw image of `screencap`: sizes, then four bytes for each dot.
-fn picture(b: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
+pub fn picture(b: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
     let n = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize);
     let (w, h) = (n(0)?, n(4)?);
     let len = w.checked_mul(h)?.checked_mul(4)?;

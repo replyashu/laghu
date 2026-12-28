@@ -10,6 +10,7 @@ mod layout;
 mod logcat;
 mod lsp;
 mod panels;
+mod preview;
 mod proc;
 mod profile;
 mod project;

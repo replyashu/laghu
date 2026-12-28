@@ -8,7 +8,7 @@ use crate::sdk::{self, Device, Package, Tools};
 use crate::templates::Template;
 use crate::lsp::{self, Ask, J, Out};
 use crate::inspect::{self, At};
-use crate::{apk, layout, logcat, profile, sign};
+use crate::{apk, layout, logcat, preview, profile, sign};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
     Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>), Lsp(&'static str, u64, Option<J>),
-    Inspect(u64, Result<Got, String>),
+    Inspect(u64, Result<Got, String>), Preview(u64, Result<([usize; 2], Vec<u8>), String>),
     Cpu(u64, Result<profile::Cpu, String>), Heap(u64, Result<profile::Heap, String>),
 }
 
@@ -29,7 +29,7 @@ pub enum Work {
     Logcat(String), #[cfg_attr(unix, allow(dead_code))] Terminal, Sdk { refresh: bool }, Emulator, Profile,
 }
 #[derive(Clone)]
-pub enum After { Nothing, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
+pub enum After { Nothing, Preview { module: Module, variant: String, serial: String, method: String, provider: Option<String> }, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug, Profile, Inspect }
@@ -143,7 +143,11 @@ pub struct Inspector {
     pub dbs: Option<Vec<String>>, pub db: Option<inspect::Db>, pub table: String, pub page: usize, pub rows: inspect::Rows, pub sql: String,
 }
 pub const PAGE: usize = 200;
+/// The Compose preview beside a Kotlin file.
+#[derive(Default)]
+pub struct Shown { turn: u64, pub busy: bool, pub method: String, pub picture: Option<egui::TextureHandle>, pub error: String, pub on: String, key: (PathBuf, usize, u64), found: Vec<preview::Preview> }
 pub struct App {
+    pub shown: Shown,
     pub insp: Inspector,
     pub prof: Profiler,
     #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
@@ -178,7 +182,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { shown: Shown::default(), insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -422,6 +426,7 @@ impl App {
             Work::Build(after) => {
                 self.refresh_git();
                 if code != 0 {
+                    if matches!(after, After::Preview { .. }) { (self.shown.busy, self.shown.error) = (false, "The build failed, so there is no new picture.".into()) }
                     let n = self.problems.iter().filter(|p| p.error).count();
                     self.build_label = if n > 0 { format!("Build failed with {n} error{} in {secs:.1}s", if n == 1 { "" } else { "s" }) } else { format!("Build failed in {secs:.1}s") };
                     if n > 0 { self.pane = Some(Pane::Problems) }
@@ -430,6 +435,12 @@ impl App {
                 self.build_label = format!("Build finished in {secs:.1}s");
                 match after {
                     After::Nothing => {}
+                    After::Preview { module, variant, serial, method, provider } => {
+                        let (Some((apk, app)), Some(adb)) = (project::built_apk(&module, &variant), self.tools.adb()) else { (self.shown.busy, self.shown.error) = (false, "Gradle finished but no APK was found for this variant.".into()); return };
+                        self.build_label = "Showing the preview".into();
+                        let t = self.shown.turn;
+                        self.task(move || Msg::Preview(t, sdk::adb(&adb, &serial, &["install", "-r", "-t", &apk.display().to_string()]).output().and_then(|_| preview::run(&At { adb, serial, app }, &method, provider.as_deref()))));
+                    }
                     After::Apk { module, variant } => match project::built_apk(&module, &variant) { Some((p, _)) => self.analyze(p), None => self.notify("Gradle finished but no APK was found for this variant.", true) },
                     After::Sign { module, variant, bundle, key } => {
                         let input = if bundle { sign::built_bundle(&module.dir, &variant) } else { project::built_apk(&module, &variant).map(|x| x.0) };
@@ -535,6 +546,11 @@ impl App {
                 Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
                 Msg::Debug(t, e) => if t == self.dbg.turn { self.debug_event(e) },
                 Msg::Inspect(t, r) => if t == self.insp.turn { self.insp.busy = false; match r { Ok(g) => self.looked(g), Err(e) => self.notify(e, true) } },
+                Msg::Preview(t, r) => if t == self.shown.turn {
+                    self.shown.busy = false;
+                    self.build_label = if r.is_ok() { "Preview ready" } else { "Preview failed" }.into();
+                    match r { Ok((size, b)) => { self.shown.error.clear(); self.shown.picture = Some(self.ctx.load_texture("preview", egui::ColorImage::from_rgba_unmultiplied(size, &b), egui::TextureOptions::LINEAR)) } Err(e) => self.shown.error = e }
+                },
                 Msg::Cpu(t, r) => if t == self.prof.turn {
                     self.prof.busy.clear();
                     match r { Ok(c) if c.samples == 0 => self.notify("The app did nothing while recording, so there is nothing to show.", true), Ok(c) => { (self.prof.view, self.prof.thread) = (Prof::Cpu, 0); self.prof.zoom.clear(); self.prof.cpu = Some(c) } Err(e) => self.notify(e, true) }
@@ -711,7 +727,7 @@ impl App {
                 if item(ui, "Analyze an APK…", None) { act = Some(Box::new(|a| if let Some(f) = rfd::FileDialog::new().add_filter("APK", &["apk"]).pick_file() { a.analyze(f) })) }
             });
             ui.menu_button("View", |ui| {
-                if ui.checkbox(&mut self.preview, "Layout preview").clicked() { ui.close() }
+                if ui.checkbox(&mut self.preview, "Layout and Compose previews").clicked() { ui.close() }
                 if ui.checkbox(&mut self.cfg.light, "Light theme").changed() { act = Some(Box::new(|a| { a.style(); a.cfg.save() })) }
                 ui.horizontal(|ui| { ui.label("Text size"); if ui.add(egui::DragValue::new(&mut self.cfg.size).range(9.0..=28.0).speed(0.1)).changed() { act = Some(Box::new(|a| a.cfg.save())) } });
             });
@@ -812,6 +828,19 @@ impl App {
         if let Some(i) = close { self.close_buffer(i, false); if self.buffers.is_empty() { return } }
         if self.find.open { self.find_bar(ui) }
         let th = self.theme();
+        let b = &self.buffers[self.active];
+        if self.preview && b.lang == crate::syntax::Lang::Kotlin {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            b.text.hash(&mut h);
+            let key = (b.path.clone(), b.text.len(), h.finish());
+            if self.shown.key != key {
+                if self.shown.key.0 != key.0 { (self.shown.picture, self.shown.error) = (None, String::new()) }
+                self.shown.found = preview::find(&b.text);
+                self.shown.key = key;
+            }
+            if !self.shown.found.is_empty() { egui::Panel::right("compose").resizable(true).default_size(300.0).show(ui, |ui| self.preview_panel(ui)); }
+        }
         let b = &mut self.buffers[self.active];
         if b.conflict {
             ui.horizontal(|ui| {
@@ -944,6 +973,49 @@ impl App {
         let Some(p) = &self.project else { return };
         let s = p.index.symbols.iter().find(|s| s.name == m && (s.container.ends_with(c) || s.file.file_stem().is_some_and(|f| f == c || c.strip_suffix("Kt").is_some_and(|c| f == c))));
         match s.map(|s| (s.file.clone(), s.line)) { Some((f, l)) => self.open_file(&f, Some((l, 1))), None => self.notify(format!("{name} is not in this project's source."), false) }
+    }
+}
+
+// ---- Compose preview ----
+impl App {
+    /// Builds and installs the app, runs one preview on the chosen device and brings back the picture.
+    pub fn render_preview(&mut self, p: preview::Preview) {
+        let Some(b) = self.buffers.get(self.active) else { return };
+        let method = format!("{}.{}", preview::class(&b.text, &b.path.file_stem().unwrap_or_default().to_string_lossy()), p.method);
+        // The previews of a library run inside an app that uses it.
+        let Some(module) = self.current_module().filter(|m| m.app).or_else(|| self.project.as_ref()?.modules.iter().find(|m| m.app).cloned()) else { self.notify("Previews need an app module.", true); return };
+        if !self.devices.iter().any(|d| d.serial == self.serial && d.state == "device") { self.notify("Previews are drawn by a device. Connect a phone or start an emulator.", true); self.pane = Some(Pane::Devices); return }
+        if self.building() { self.notify("A build is already running.", true); return }
+        let (variant, serial) = (self.variant.clone(), self.serial.clone());
+        self.shown.turn += 1;
+        self.shown.method = method.clone();
+        self.shown.on = self.devices.iter().find(|d| d.serial == serial).map_or(serial.clone(), |d| if d.model.is_empty() { d.serial.clone() } else { d.model.clone() });
+        let was = self.module.clone();
+        self.module = module.name.clone();
+        self.build_variant(After::Preview { module, variant, serial, method, provider: p.provider });
+        self.module = was;
+        // Saving can fail, and then no build starts.
+        self.shown.busy = self.building();
+    }
+    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        let mut run = None;
+        let line = self.buffers[self.active].line_col().0;
+        // The preview at the cursor, or the last one above it.
+        let at = self.shown.found.iter().rposition(|p| p.from <= line).unwrap_or(0);
+        ui.horizontal(|ui| {
+            let cur = &self.shown.found[at];
+            let mut go = None;
+            egui::ComboBox::from_id_salt("previews").selected_text(&cur.label).show_ui(ui, |ui| for (i, p) in self.shown.found.iter().enumerate() { if ui.selectable_label(i == at, &p.label).clicked() { go = Some(p.line) } });
+            if let Some(l) = go { self.buffers[self.active].goto = Some((l, 1)) }
+            if ui.add_enabled(!self.shown.busy, egui::Button::new("Show")).on_hover_text("Builds the app, installs it on the chosen device and runs this preview there").clicked() { run = Some(cur.clone()) }
+            if self.shown.busy { ui.spinner(); }
+        });
+        if !self.shown.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, &self.shown.error); }
+        if let Some(t) = &self.shown.picture {
+            ui.weak(format!("{} on {}", self.shown.method.rsplit('.').next().unwrap_or(""), self.shown.on));
+            ui.add(egui::Image::new(t).shrink_to_fit());
+        } else if self.shown.error.is_empty() { ui.weak("Press Show to draw this preview on the chosen device."); }
+        if let Some(p) = run { self.render_preview(p) }
     }
 }
 
@@ -1803,5 +1875,30 @@ mod tests {
         eframe::App::on_exit(&mut w.app, None);
         assert_eq!(sh("ls /data/local/tmp | grep ferrostudio"), "");
         sh(&format!("run-as {app} rm -r files databases"));
+    }
+
+    /// Draws Compose previews on a device. Run with FS_SERIAL and FS_SRC set to a Compose project.
+    #[test] #[ignore] fn compose_previews_through_the_window() {
+        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists()).unwrap().to_path_buf();
+        let before = crate::proc::Cmd::new("/usr/bin/find", &[&root.display().to_string(), "-name", "*.kt*"]).output().unwrap();
+        let serial = std::env::var("FS_SERIAL").unwrap();
+        let mut w = open(&root);
+        w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
+        w.app.serial = serial;
+        for (line, name, provider, fails) in [(17, "CardPreview: Red card", None, false), (23, "NamedPreview", Some("dev.ferrostudio.compose.Names"), false), (25, "BrokenPreview", None, true)] {
+            w.app.open_file(&src, Some((line, 1)));
+            for _ in 0..3 { w.frame(vec![]) }
+            assert!(w.text.contains(name), "{}", w.text);
+            let p = w.app.shown.found.iter().find(|p| p.label == name).unwrap();
+            assert_eq!((p.line, p.provider.as_deref()), (line, provider));
+            let t = Instant::now();
+            let (x, y) = w.find("Show"); w.click(x, y);
+            assert!(w.app.shown.busy, "{:?}", w.app.note.as_ref().map(|n| &n.0));
+            w.until("picture", |w| !w.app.shown.busy);
+            println!("{name}: {:?} {:?}", t.elapsed(), w.app.shown.error);
+            if fails { assert!(w.app.shown.error.contains("no data (Cards.kt:25)")) } else { assert_eq!(w.app.shown.error, ""); assert!(w.app.shown.picture.is_some()) }
+        }
+        assert_eq!(before, crate::proc::Cmd::new("/usr/bin/find", &[&root.display().to_string(), "-name", "*.kt*"]).output().unwrap());
     }
 }
