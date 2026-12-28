@@ -7,6 +7,7 @@ use crate::project::{self, Hit, Index, Module, Problem, Symbol};
 use crate::sdk::{self, Device, Package, Tools};
 use crate::templates::Template;
 use crate::lsp::{self, Ask, J, Out};
+use crate::inspect::{self, At};
 use crate::{apk, layout, logcat, profile, sign};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut as Sc, Modifiers as M, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 pub enum Msg {
     Proc(Event), Index(PathBuf, Index), Library(Library), Devices(Vec<Device>), Pids(String, Vec<u32>), Avds(Vec<String>),
     Search(u64, Vec<Hit>), Packages(Result<Vec<Package>, String>), Git(PathBuf, Option<Git>), Diff(String, String), Note(String, bool), Apk(Result<apk::Report, String>), Debug(u64, Ev), Signed(Result<(PathBuf, String), String>), Lsp(&'static str, u64, Option<J>),
+    Inspect(u64, Result<Got, String>),
     Cpu(u64, Result<profile::Cpu, String>), Heap(u64, Result<profile::Heap, String>),
 }
 
@@ -30,7 +32,7 @@ pub enum Work {
 pub enum After { Nothing, Run { module: Module, variant: String, serial: String, debug: bool }, Apk { module: Module, variant: String }, Sign { module: Module, variant: String, bundle: bool, key: Arc<sign::Key> } }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug, Profile }
+pub enum Pane { Build, Problems, Logcat, Terminal, Devices, Sdk, Search, Apk, Diff, Debug, Profile, Inspect }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side { Files, Structure, Git }
 
@@ -85,6 +87,12 @@ pub enum Dialog {
     Replace,
     RenameSymbol { name: String, path: PathBuf, at: usize },
     Fixes(Vec<J>),
+    /// A text file of the running app: path, text as edited, text as read.
+    AppFile { path: String, text: String, was: String },
+    /// One value of a table: its statement up to the value, the rest of it, and the new value.
+    Cell { column: String, head: String, tail: String, value: String, null: bool },
+    /// Something that changes the device, shown once more before it happens.
+    Confirm { title: String, detail: String, go: String, act: Change },
     /// Edits to look over: file, text before, text after.
     Edits { title: String, files: Vec<(PathBuf, String, String)>, error: String },
     Servers,
@@ -120,7 +128,23 @@ pub struct Profiler {
     pub view: Prof, pub live: profile::Live, pub app: String, pub serial: String, out: Console, pub busy: String, turn: u64,
     pub cpu: Option<profile::Cpu>, pub thread: usize, pub zoom: Vec<usize>, pub heap: Option<profile::Heap>, pub dump: Option<PathBuf>, pub filter: String, pub sort: u8,
 }
+/// A change to the running app's data.
+#[derive(Clone)]
+pub enum Change { Sql(String), Write(String, Vec<u8>), Delete(String) }
+/// What a look into the app brought back.
+pub enum Got { Screen(inspect::Shot), Files(String, Vec<inspect::Entry>), Text(String, String), Saved(String), Dbs(Vec<String>), Db(inspect::Db, Option<(String, inspect::Rows)>), Rows(inspect::Db, String, inspect::Rows), Failed(inspect::Db, String), Changed(String) }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Look { #[default] Layout, Files, Data }
+#[derive(Default)]
+pub struct Inspector {
+    pub look: Look, pub busy: bool, turn: u64, pub at: Option<At>,
+    pub shot: Option<egui::TextureHandle>, pub size: [usize; 2], pub root: Option<inspect::View>, pub sel: Vec<usize>, pub show_sel: bool,
+    pub dir: String, pub files: Option<Vec<inspect::Entry>>,
+    pub dbs: Option<Vec<String>>, pub db: Option<inspect::Db>, pub table: String, pub page: usize, pub rows: inspect::Rows, pub sql: String,
+}
+pub const PAGE: usize = 200;
 pub struct App {
+    pub insp: Inspector,
     pub prof: Profiler,
     #[cfg(unix)] pub terms: Vec<crate::term::Term>, #[cfg(unix)] pub term_tab: usize, pub term_focus: bool,
     pub lsp: HashMap<&'static str, lsp::Server>, lsp_turn: u64,
@@ -154,7 +178,7 @@ impl App {
         let cfg = Config::load();
         let tools = Tools::detect(cfg.sdk.clone(), cfg.jdk.clone());
         let poll = Arc::new(Mutex::new(Poll { adb: tools.adb(), ..Default::default() }));
-        let mut a = App { prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
+        let mut a = App { insp: Inspector::default(), prof: Profiler::default(), #[cfg(unix)] terms: vec![], #[cfg(unix)] term_tab: 0, term_focus: false, dbg: Debug::default(), lsp: HashMap::new(), lsp_turn: 0,
             ctx: ctx.clone(), tx, rx, ptx, poll, cfg, tools, lib: Library::default(), lib_ready: false, project: None, buffers: vec![], active: 0,
             side: Side::Files, pane: Some(Pane::Build), module: String::new(), variant: "debug".into(), serial: String::new(), devices: vec![], avds: vec![], packages: Ok(vec![]), packages_busy: false, sdk_filter: String::new(),
             jobs: HashMap::new(), next_job: 1, build: Console::default(), build_label: String::new(), build_start: Instant::now(), problems: vec![],
@@ -245,6 +269,7 @@ impl App {
         self.stop_analysis();
         self.stop_profile();
         self.forget_dump();
+        self.insp = Inspector { turn: self.insp.turn + 1, ..Default::default() };
         self.prof = Profiler { turn: self.prof.turn + 1, ..Default::default() };
         self.buffers.clear();
         self.active = 0;
@@ -509,6 +534,7 @@ impl App {
                 Msg::Diff(n, d) => { self.diff = (n, d); self.pane = Some(Pane::Diff) }
                 Msg::Note(s, bad) => { self.notify(s, bad); self.refresh_git() }
                 Msg::Debug(t, e) => if t == self.dbg.turn { self.debug_event(e) },
+                Msg::Inspect(t, r) => if t == self.insp.turn { self.insp.busy = false; match r { Ok(g) => self.looked(g), Err(e) => self.notify(e, true) } },
                 Msg::Cpu(t, r) => if t == self.prof.turn {
                     self.prof.busy.clear();
                     match r { Ok(c) if c.samples == 0 => self.notify("The app did nothing while recording, so there is nothing to show.", true), Ok(c) => { (self.prof.view, self.prof.thread) = (Prof::Cpu, 0); self.prof.zoom.clear(); self.prof.cpu = Some(c) } Err(e) => self.notify(e, true) }
@@ -723,7 +749,7 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
+            let panes = [(Pane::Build, "Build"), (Pane::Problems, "Problems"), (Pane::Debug, "Debug"), (Pane::Profile, "Profiler"), (Pane::Inspect, "Inspector"), (Pane::Logcat, "Logcat"), (Pane::Terminal, "Terminal"), (Pane::Search, "Search"), (Pane::Devices, "Devices"), (Pane::Sdk, "SDK")];
             for (p, n) in panes {
                 let on = self.pane == Some(p);
                 let n = if p == Pane::Problems && !self.all_problems().is_empty() { format!("{n} {}", self.all_problems().len()) } else { n.to_string() };
@@ -918,6 +944,93 @@ impl App {
         let Some(p) = &self.project else { return };
         let s = p.index.symbols.iter().find(|s| s.name == m && (s.container.ends_with(c) || s.file.file_stem().is_some_and(|f| f == c || c.strip_suffix("Kt").is_some_and(|c| f == c))));
         match s.map(|s| (s.file.clone(), s.line)) { Some((f, l)) => self.open_file(&f, Some((l, 1))), None => self.notify(format!("{name} is not in this project's source."), false) }
+    }
+}
+
+// ---- Inspector ----
+impl App {
+    fn look(&mut self, f: impl FnOnce(At, Tools) -> Result<Got, String> + Send + 'static) {
+        if self.insp.busy { return }
+        let Some((adb, serial, app)) = self.app_on_device() else { return };
+        let at = At { adb, serial, app };
+        // Another device or app starts afresh.
+        if self.insp.at.as_ref().is_some_and(|o| o.serial != at.serial || o.app != at.app) { self.insp = Inspector { look: self.insp.look, turn: self.insp.turn, ..Default::default() } }
+        self.insp.at = Some(at.clone());
+        self.insp.turn += 1;
+        self.insp.busy = true;
+        let (t, tools) = (self.insp.turn, self.tools.clone());
+        self.task(move || Msg::Inspect(t, f(at, tools)));
+    }
+    pub fn look_at_screen(&mut self) { self.look(|at, _| Ok(Got::Screen(inspect::screen(&at)?))) }
+    pub fn look_at_files(&mut self, dir: String) { self.look(move |at, _| Ok(Got::Files(dir.clone(), inspect::list(&at, &dir)?))) }
+    pub fn look_at_dbs(&mut self) { self.look(|at, _| Ok(Got::Dbs(inspect::databases(&at)?))) }
+    pub fn view_app_file(&mut self, path: String, size: u64) {
+        if size > 1 << 20 { self.notify("This file is too large to show. Save it to this computer instead.", true); return }
+        self.look(move |at, _| { let b = inspect::read(&at, &path)?; match String::from_utf8(b) { Ok(t) if !t.contains('\0') => Ok(Got::Text(path, t)), _ => Err("This file is not text. Save it to this computer instead.".into()) } })
+    }
+    pub fn save_app_file(&mut self, path: String, to: PathBuf) { self.look(move |at, _| { std::fs::write(&to, inspect::read(&at, &path)?).map_err(|e| e.to_string())?; Ok(Got::Saved(format!("Saved {}", to.display()))) }) }
+    pub fn open_db(&mut self, path: String) {
+        self.insp.look = Look::Data;
+        self.look(move |at, t| {
+            let s = inspect::sqlite(&t).ok_or("Reading databases needs sqlite3, which comes with the SDK's platform-tools.")?;
+            let d = inspect::Db::open(&at, &path, s)?;
+            let first = d.tables.first().cloned().map(|t| d.page(&t, 0, PAGE).map(|r| (t, r))).transpose()?;
+            Ok(Got::Db(d, first))
+        })
+    }
+    /// Shows a page of a table, or the result of a statement that only reads. `fresh` copies the database again first.
+    pub fn read_db(&mut self, what: String, page: Option<usize>, fresh: bool) {
+        if self.insp.busy { return }
+        let Some(mut d) = self.insp.db.take() else { return };
+        self.insp.page = page.unwrap_or(0);
+        self.look(move |_, _| {
+            let r = if fresh { d.refresh() } else { Ok(()) }.and_then(|_| match page { Some(p) => d.page(&what, p * PAGE, PAGE), None => d.query(&what) });
+            Ok(match r { Ok(r) => Got::Rows(d, if page.is_some() { what } else { String::new() }, r), Err(e) => Got::Failed(d, e) })
+        })
+    }
+    /// Carries out a change the person has confirmed.
+    pub fn change_app(&mut self, c: Change) {
+        if self.insp.busy { self.notify("Wait for the current step to finish, then try again.", true); return }
+        // The chosen device can change by itself, such as when a phone is unplugged. A change only goes where it was shown.
+        let shown = match &c { Change::Sql(_) => self.insp.db.as_ref().map(|d| &d.at), _ => self.insp.at.as_ref() }.cloned();
+        let Some((_, serial, app)) = self.app_on_device() else { return };
+        if shown.is_none_or(|a| a.serial != serial || a.app != app) { self.notify("The chosen device or app is no longer the one you were looking at, so nothing was changed.", true); return }
+        match c {
+            Change::Sql(sql) => {
+                let Some(mut d) = self.insp.db.take() else { return };
+                let (table, page) = (self.insp.table.clone(), self.insp.page);
+                self.look(move |_, _| {
+                    if let Err(e) = d.change(&sql) { return Ok(Got::Failed(d, e)) }
+                    let t = if d.tables.contains(&table) { Some(table) } else { d.tables.first().cloned() };
+                    let r = match &t { Some(t) => d.page(t, page * PAGE, PAGE), None => Ok(Default::default()) };
+                    Ok(match r { Ok(r) => Got::Rows(d, t.unwrap_or_default(), r), Err(e) => Got::Failed(d, e) })
+                })
+            }
+            Change::Write(p, b) => self.look(move |at, _| { inspect::write(&at, &p, &b)?; Ok(Got::Changed(format!("Wrote {p}"))) }),
+            Change::Delete(p) => self.look(move |at, _| { inspect::delete(&at, &p)?; Ok(Got::Changed(format!("Deleted {p}"))) }),
+        }
+    }
+    fn looked(&mut self, g: Got) {
+        let i = &mut self.insp;
+        match g {
+            Got::Screen(s) => { i.shot = Some(self.ctx.load_texture("screen", egui::ColorImage::from_rgba_unmultiplied(s.size, &s.rgba), egui::TextureOptions::LINEAR)); (i.size, i.root) = (s.size, Some(s.root)); i.sel.clear() }
+            Got::Files(d, v) => (i.dir, i.files) = (d, Some(v)),
+            Got::Text(path, text) => self.dialog = Some(Dialog::AppFile { path, was: text.clone(), text }),
+            Got::Saved(s) => self.notify(s, false),
+            Got::Dbs(v) => { if i.db.is_none() && v.len() == 1 { let p = v[0].clone(); i.dbs = Some(v); self.open_db(p) } else { i.dbs = Some(v) } }
+            Got::Db(d, first) => { i.db = Some(d); i.page = 0; (i.table, i.rows) = first.unwrap_or_default() }
+            Got::Rows(d, t, r) => { i.db = Some(d); if !t.is_empty() { i.table = t } else { i.table.clear() } i.rows = r }
+            Got::Failed(d, e) => { i.db = Some(d); self.notify(e, true) }
+            Got::Changed(s) => { let d = i.dir.clone(); self.notify(s, false); self.look_at_files(d) }
+        }
+    }
+    /// Opens the layout file that gives a view its id.
+    pub fn open_view_source(&mut self, id: &str) {
+        let Some(n) = id.split_once(":id/").map(|x| x.1.to_string()) else { return };
+        let Some(p) = &self.project else { return };
+        let re = regex::Regex::new(&format!(r#""@\+id/{}""#, regex::escape(&n))).unwrap();
+        let hit = p.index.files.iter().filter(|f| f.extension().is_some_and(|e| e == "xml") && f.parent().and_then(|d| d.file_name()).is_some_and(|d| d.to_string_lossy().starts_with("layout"))).find_map(|f| { let t = std::fs::read_to_string(f).ok()?; let l = t.lines().position(|l| re.is_match(l))?; Some((f.clone(), l + 1)) });
+        match hit { Some((f, l)) => self.open_file(&f, Some((l, 1))), None => self.notify(format!("No layout in this project defines {n}."), false) }
     }
 }
 
@@ -1176,6 +1289,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for (_, j) in self.jobs.values() { j.stop() }
         self.lsp.clear();
+        self.insp.db = None;
         self.forget_dump();
         #[cfg(unix)]
         self.terms.clear();
@@ -1622,5 +1736,72 @@ mod tests {
         let ps = crate::proc::Cmd::new("/bin/ps", &["-axo", "pgid=,pid=,rss=,comm="]).output().unwrap();
         say("stops", (!ps.lines().any(|l| l.split_whitespace().next() == Some(&pid.to_string()))).then_some(Duration::ZERO), String::new());
         assert!(bad.is_empty(), "failed: {bad:?}");
+    }
+
+    /// Looks into a running app and changes its data. Run with FS_SERIAL and FS_SRC set.
+    #[test] #[ignore] fn inspecting_through_the_window() {
+        let src = PathBuf::from(std::env::var("FS_SRC").unwrap());
+        let root = src.ancestors().find(|d| d.join("settings.gradle.kts").exists()).unwrap().to_path_buf();
+        let serial = std::env::var("FS_SERIAL").unwrap();
+        let mut w = open(&root);
+        w.until("device", |w| w.app.devices.iter().any(|d| d.serial == serial));
+        w.app.serial = serial.clone();
+        let (adb, _, app) = w.app.app_on_device().unwrap();
+        let sh = |c: &str| sdk::adb(&adb, &serial, &["shell", c]).output().unwrap_or_default();
+        sh(&format!("run-as {app} sh -c 'mkdir -p files databases; echo one > files/note.txt; rm -f databases/*; sqlite3 databases/app.db \"create table notes(id integer primary key, body text); insert into notes(body) values(1),(2)\"'"));
+        let press = |w: &mut Win, t: &str| { w.frame(vec![]); w.frame(vec![]); let (x, y) = w.find(t); w.click(x, y); w.frame(vec![]) };
+        sh(&format!("am start -W -n {app}/.MainActivity"));
+        std::thread::sleep(Duration::from_millis(800));
+        w.app.pane = Some(Pane::Inspect);
+        press(&mut w, "Capture screen");
+        w.until("screen", |w| w.app.insp.root.is_some());
+        for _ in 0..3 { w.frame(vec![]) }
+        assert!(w.text.contains("TextView  #greeting"), "{}", w.text);
+        press(&mut w, "TextView  #greeting  \"Hello Ada 24\"");
+        assert!(w.text.contains("android.widget.TextView") && w.text.contains(" px"), "{}", w.text);
+        press(&mut w, "Open in layout file");
+        let b = &w.app.buffers[w.app.active];
+        assert!(b.path.ends_with("res/layout/activity_main.xml"));
+        // Files.
+        press(&mut w, "App files");
+        w.until("files", |w| w.app.insp.files.is_some());
+        press(&mut w, "files/");
+        w.until("folder", |w| w.app.insp.dir == "files" && !w.app.insp.busy);
+        press(&mut w, "note.txt");
+        w.until("text", |w| matches!(&w.app.dialog, Some(Dialog::AppFile { was, .. }) if was == "one\n"));
+        if let Some(Dialog::AppFile { text, .. }) = &mut w.app.dialog { *text = "two\n".into() }
+        press(&mut w, "Write to device…");
+        assert!(w.text.contains("Replace this file on the device?"));
+        assert_eq!(sh(&format!("run-as {app} cat files/note.txt")), "one\n", "nothing is written before it is confirmed");
+        w.key(Key::Enter, M::NONE);
+        assert!(matches!(w.app.dialog, Some(Dialog::Confirm { .. })));
+        press(&mut w, "Replace");
+        w.until("written", |w| !w.app.insp.busy);
+        assert_eq!(sh(&format!("run-as {app} cat files/note.txt")), "two\n");
+        // Databases. The only one opens by itself.
+        press(&mut w, "Databases");
+        w.until("rows", |w| w.app.insp.rows.rows.len() == 2);
+        assert_eq!(w.app.insp.rows.cols, ["id", "body"]);
+        w.app.dialog = Some(Dialog::Cell { column: "body".into(), head: "UPDATE \"notes\" SET \"body\" = ".into(), tail: " WHERE rowid = 2".into(), value: "it's".into(), null: false });
+        press(&mut w, "Review change");
+        assert!(w.text.contains("SET \"body\" = 'it''s' WHERE rowid = 2"));
+        press(&mut w, "Change");
+        w.until("changed", |w| w.app.insp.rows.rows.get(1).is_some_and(|r| r[1].as_deref() == Some("it's")));
+        assert_eq!(sh(&format!("run-as {app} sqlite3 databases/app.db 'select body from notes'")), "1\nit's\n");
+        w.app.read_db("select count(*) as many from notes".into(), None, false);
+        w.until("query", |w| w.app.insp.rows.cols == ["many"]);
+        // Another device in the meantime stops a change.
+        w.app.serial = "emulator-1".into();
+        w.app.change_app(Change::Sql("delete from notes".into()));
+        w.app.change_app(Change::Delete("files".into()));
+        assert!(w.app.note.as_ref().unwrap().0.contains("nothing was changed"));
+        assert_eq!(sh(&format!("run-as {app} sqlite3 databases/app.db 'select count(*) from notes'")), "2\n");
+        w.app.serial = serial.clone();
+        press(&mut w, "App files");
+        w.app.change_app(Change::Delete("files/note.txt".into()));
+        w.until("deleted", |w| !w.app.insp.busy && w.app.insp.files.as_ref().is_some_and(|f| f.is_empty()));
+        eframe::App::on_exit(&mut w.app, None);
+        assert_eq!(sh("ls /data/local/tmp | grep ferrostudio"), "");
+        sh(&format!("run-as {app} rm -r files databases"));
     }
 }

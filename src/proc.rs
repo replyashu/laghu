@@ -31,6 +31,15 @@ impl Cmd {
         { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }
         c
     }
+    /// Runs to completion with `input`, for output that is not text.
+    pub fn bytes(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut c = self.build().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", self.program.display()))?;
+        let mut w = c.stdin.take().unwrap();
+        let o = std::thread::scope(|s| { s.spawn(move || { let _ = w.write_all(input); }); c.wait_with_output() }).map_err(|e| e.to_string())?;
+        if o.status.success() { return Ok(o.stdout) }
+        let e = String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).trim().to_string();
+        Err(if e.is_empty() { format!("{} failed.", self.program.file_name().unwrap_or_default().to_string_lossy()) } else { e })
+    }
     /// Runs to completion. Returns stdout, or stderr as the error.
     pub fn output(&self) -> Result<String, String> {
         let o = self.build().stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", self.program.display()))?;

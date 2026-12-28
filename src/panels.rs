@@ -7,7 +7,7 @@ use crate::syntax::Lang;
 use crate::templates::{self, Template};
 use crate::apk::size;
 use crate::profile::{Node, Point};
-use crate::{apk, logcat, lsp, sdk, sign};
+use crate::{apk, inspect, logcat, lsp, sdk, sign};
 use eframe::egui::{self, Align2, Color32, FontId, Key, RichText, Stroke, vec2};
 use std::path::{Path, PathBuf};
 
@@ -212,6 +212,7 @@ impl App {
             Pane::Apk => self.apk_pane(ui),
             Pane::Debug => self.debug_pane(ui),
             Pane::Profile => self.profile_pane(ui),
+            Pane::Inspect => self.inspect_pane(ui),
             Pane::Diff => {
                 ui.strong(&self.diff.0);
                 let lines: Vec<&str> = self.diff.1.lines().collect();
@@ -224,6 +225,140 @@ impl App {
         }
     }
 
+    fn inspect_pane(&mut self, ui: &mut egui::Ui) {
+        let was = self.insp.look;
+        ui.horizontal(|ui| {
+            for (v, t) in [(Look::Layout, "Layout"), (Look::Files, "App files"), (Look::Data, "Databases")] { ui.selectable_value(&mut self.insp.look, v, t); }
+            ui.separator();
+            if ui.add_enabled(!self.insp.busy, egui::Button::new(if self.insp.look == Look::Layout { "Capture screen" } else { "Refresh" })).clicked() {
+                match self.insp.look {
+                    Look::Layout => self.look_at_screen(),
+                    Look::Files => { let d = self.insp.dir.clone(); self.look_at_files(d) }
+                    Look::Data => if self.insp.db.is_some() && !self.insp.table.is_empty() { let (t, p) = (self.insp.table.clone(), self.insp.page); self.read_db(t, Some(p), true) } else { self.look_at_dbs() },
+                }
+            }
+            if self.insp.busy { ui.spinner(); }
+            if let Some(a) = &self.insp.at { ui.weak(&a.app); }
+        });
+        ui.separator();
+        // The first visit to a tab loads it.
+        if was != self.insp.look && !self.insp.busy { match self.insp.look { Look::Files if self.insp.files.is_none() => self.look_at_files(String::new()), Look::Data if self.insp.dbs.is_none() => self.look_at_dbs(), _ => {} } }
+        match self.insp.look { Look::Layout => self.layout_view(ui), Look::Files => self.files_view(ui), Look::Data => self.data_view(ui) }
+    }
+    fn layout_view(&mut self, ui: &mut egui::Ui) {
+        let (Some(root), Some(tex)) = (&self.insp.root, &self.insp.shot) else { ui.weak("Capture the screen of the device to see which views it is made of."); return };
+        let mut pick: Option<Vec<usize>> = None;
+        let mut open = None;
+        let size = self.insp.size;
+        let (h, w) = (ui.available_height(), ui.available_width());
+        let scale = (h / size[1] as f32).min(w * 0.4 / size[0] as f32);
+        ui.horizontal_top(|ui| {
+            let (r, resp) = ui.allocate_exact_size(vec2(size[0] as f32 * scale, size[1] as f32 * scale), egui::Sense::click());
+            egui::Image::new(tex).paint_at(ui, r);
+            let to = |b: &[i32; 4]| egui::Rect::from_min_max(r.min + vec2(b[0] as f32, b[1] as f32) * scale, r.min + vec2(b[2] as f32, b[3] as f32) * scale).intersect(r);
+            let under = resp.hover_pos().and_then(|p| { let p = (p - r.min) / scale; inspect::hit(root, p.x as i32, p.y as i32) });
+            if let Some(v) = under.as_ref().and_then(|p| inspect::view(root, p)) { ui.painter().rect_stroke(to(&v.rect), 0, Stroke::new(1.0, Color32::from_rgb(0x5b, 0x9b, 0xd5)), egui::StrokeKind::Inside); }
+            if let Some(v) = inspect::view(root, &self.insp.sel) { ui.painter().rect_stroke(to(&v.rect), 0, Stroke::new(2.0, crate::app::ACCENT), egui::StrokeKind::Inside); }
+            if resp.clicked() { pick = under }
+            let rest = ui.available_width();
+            ui.allocate_ui(vec2(rest * 0.6, h), |ui| egui::ScrollArea::both().id_salt("views").auto_shrink([false, false]).show(ui, |ui| view_tree(ui, root, &mut vec![], &self.insp.sel, self.insp.show_sel, &mut pick)));
+            ui.vertical(|ui| if let Some(v) = inspect::view(root, &self.insp.sel) {
+                ui.strong(&v.class);
+                egui::Grid::new("view").num_columns(2).show(ui, |ui| {
+                    let b = v.rect;
+                    for (k, t) in [("Id", v.id.clone()), ("Text", v.text.clone()), ("Description", v.desc.clone()), ("Position", format!("{}, {}", b[0], b[1])), ("Size", format!("{} × {} px", b[2] - b[0], b[3] - b[1])), ("State", v.flags.join(", "))] { if !t.is_empty() { ui.weak(k); ui.add(egui::Label::new(t).wrap()); ui.end_row(); } }
+                });
+                if v.id.contains(":id/") && !v.id.starts_with("android:") && ui.button("Open in layout file").clicked() { open = Some(v.id.clone()) }
+            });
+        });
+        self.insp.show_sel = false;
+        if let Some(p) = pick { self.insp.show_sel = true; self.insp.sel = p }
+        if let Some(id) = open { self.open_view_source(&id) }
+    }
+    fn files_view(&mut self, ui: &mut egui::Ui) {
+        let dir = self.insp.dir.clone();
+        let join = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
+        let mut go = None;
+        ui.horizontal(|ui| {
+            if ui.link("App data").clicked() { go = Some(String::new()) }
+            let mut at = String::new();
+            for p in dir.split('/').filter(|p| !p.is_empty()) { ui.weak("/"); if !at.is_empty() { at.push('/') } at += p; if ui.link(p).clicked() { go = Some(at.clone()) } }
+            ui.separator();
+            if ui.add_enabled(!self.insp.busy && self.insp.files.is_some(), egui::Button::new("Add file…")).clicked() && let Some(f) = rfd::FileDialog::new().pick_file() {
+                let to = join(&f.file_name().unwrap_or_default().to_string_lossy());
+                match std::fs::read(&f) { Ok(b) => { let old = self.insp.files.iter().flatten().any(|e| join(&e.name) == to); self.dialog = Some(Dialog::Confirm { title: if old { "Replace this file on the device?" } else { "Add this file to the device?" }.into(), detail: format!("{to}\n{}", size(b.len() as u64)), go: if old { "Replace" } else { "Add" }.into(), act: Change::Write(to, b) }) } Err(e) => self.notify(e.to_string(), true) }
+            }
+        });
+        let Some(files) = self.insp.files.clone() else { ui.weak("Shows the private files of the app. This needs a debug build."); return };
+        if files.is_empty() { ui.weak("This folder is empty."); }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| for e in &files {
+            ui.horizontal(|ui| {
+                let p = join(&e.name);
+                if ui.add(egui::Button::new(if e.dir { RichText::new(format!("{}/", e.name)).strong() } else { RichText::new(&e.name) }).frame(false)).clicked() { if e.dir { go = Some(p.clone()) } else if dir == "databases" { self.open_db(p.clone()) } else { self.view_app_file(p.clone(), e.size) } }
+                if !e.dir { ui.weak(size(e.size)); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Delete…").clicked() { self.dialog = Some(Dialog::Confirm { title: if e.dir { "Delete this folder and everything in it?" } else { "Delete this file?" }.into(), detail: format!("{p}\nIt is removed from the device and cannot be brought back."), go: "Delete".into(), act: Change::Delete(p.clone()) }) }
+                    if !e.dir && ui.small_button("Save to computer…").clicked() && let Some(to) = rfd::FileDialog::new().set_file_name(&e.name).save_file() { self.save_app_file(p.clone(), to) }
+                });
+            });
+        });
+        if let Some(d) = go { self.look_at_files(d) }
+    }
+    fn data_view(&mut self, ui: &mut egui::Ui) {
+        let Some(dbs) = self.insp.dbs.clone() else { ui.weak("Shows the SQLite databases of the app, Room's included. This needs a debug build."); return };
+        if dbs.is_empty() { ui.weak("The app has no databases yet."); return }
+        let (mut table, mut run, mut cell) = (None, false, None);
+        ui.horizontal(|ui| {
+            let cur = self.insp.db.as_ref().map(|d| d.path.clone()).unwrap_or("Choose a database".into());
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("db").selected_text(cur.trim_start_matches("databases/")).show_ui(ui, |ui| for d in &dbs { if ui.selectable_label(*d == cur, d.trim_start_matches("databases/")).clicked() { pick = Some(d.clone()) } });
+            if let Some(p) = pick { self.open_db(p) }
+            if self.insp.db.is_none() { return }
+            let r = ui.add(egui::TextEdit::singleline(&mut self.insp.sql).font(egui::TextStyle::Monospace).hint_text("SQL statement").desired_width(ui.available_width() - 60.0));
+            run = ui.add_enabled(!self.insp.busy, egui::Button::new("Run")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+        });
+        if run {
+            let sql = self.insp.sql.trim().to_string();
+            if inspect::reads(&sql) { self.read_db(sql, None, false) } else if !sql.is_empty() { self.confirm_sql(sql) }
+        }
+        let Some(db) = &self.insp.db else { return };
+        let rows = &self.insp.rows;
+        ui.horizontal_top(|ui| {
+            let h = ui.available_height();
+            ui.allocate_ui(vec2(170.0, h), |ui| egui::ScrollArea::vertical().id_salt("tables").auto_shrink([false, false]).show(ui, |ui| for t in &db.tables { if ui.selectable_label(*t == self.insp.table, t).clicked() { table = Some((t.clone(), 0)) } }));
+            ui.vertical(|ui| {
+                if !self.insp.table.is_empty() { ui.horizontal(|ui| {
+                    let p = self.insp.page;
+                    if ui.add_enabled(p > 0, egui::Button::new("Previous").small()).clicked() { table = Some((self.insp.table.clone(), p - 1)) }
+                    ui.weak(if rows.rows.is_empty() { "No rows".into() } else { format!("Rows {} to {}", p * PAGE + 1, p * PAGE + rows.rows.len()) });
+                    if ui.add_enabled(rows.rows.len() == PAGE, egui::Button::new("Next").small()).clicked() { table = Some((self.insp.table.clone(), p + 1)) }
+                    if !rows.ids.is_empty() { ui.weak("Click a value to change it."); }
+                }); }
+                egui::ScrollArea::both().id_salt("rows").auto_shrink([false, false]).show(ui, |ui| egui::Grid::new("rows").striped(true).show(ui, |ui| {
+                    for c in &rows.cols { ui.strong(c); }
+                    ui.end_row();
+                    for (i, r) in rows.rows.iter().enumerate() {
+                        for (j, v) in r.iter().enumerate() {
+                            let short: String = v.as_deref().unwrap_or("NULL").chars().take(80).map(|c| if c == '\n' { ' ' } else { c }).collect();
+                            let t = if v.is_none() { RichText::new(short).weak() } else { RichText::new(short).monospace() };
+                            if ui.add(egui::Button::new(t).frame(false)).clicked() && !self.insp.table.is_empty() && let (Some(id), Some(c)) = (rows.ids.get(i), rows.cols.get(j)) { cell = Some((c.clone(), *id, v.clone())) }
+                        }
+                        ui.end_row();
+                    }
+                }));
+            });
+        });
+        if let Some((column, id, v)) = cell {
+            let t = inspect::name(&self.insp.table);
+            self.dialog = Some(Dialog::Cell { head: format!("UPDATE {t} SET {} = ", inspect::name(&column)), tail: format!(" WHERE rowid = {id}"), column, null: v.is_none(), value: v.unwrap_or_default() })
+        }
+        if let Some((t, p)) = table { self.read_db(t, Some(p), false) }
+    }
+    fn sql_confirm(&self, sql: String) -> Dialog {
+        let closes = self.insp.db.as_ref().is_some_and(|d| !d.live);
+        Dialog::Confirm { title: "Change the database on the device?".into(), detail: format!("{sql}{}", if closes { "\n\nThis device has no sqlite3, so the app is closed first." } else { "" }), go: "Change".into(), act: Change::Sql(sql) }
+    }
+    fn confirm_sql(&mut self, sql: String) { self.dialog = Some(self.sql_confirm(sql)) }
     fn profile_pane(&mut self, ui: &mut egui::Ui) {
         let (on, busy) = (self.profiling(), !self.prof.busy.is_empty());
         ui.horizontal(|ui| {
@@ -691,6 +826,34 @@ impl App {
                         if ui.button("Cancel").clicked() { keep = false }
                     });
                 }
+                Dialog::Confirm { title, detail, go, act } => {
+                    ui.heading(title.as_str());
+                    if let Some(a) = &self.insp.at { ui.weak(format!("{} on {}", a.app, a.serial)); }
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| ui.monospace(detail.as_str()));
+                    ui.horizontal(|ui| {
+                        // Enter does nothing here, so a change always takes a click.
+                        if ui.button("Cancel").clicked() { keep = false }
+                        if ui.button(go.as_str()).clicked() { self.change_app(act.clone()); keep = false }
+                    });
+                }
+                Dialog::Cell { column, head, tail, value, null } => {
+                    ui.heading(format!("Change {column}"));
+                    ui.add_enabled(!*null, egui::TextEdit::multiline(value).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY));
+                    ui.checkbox(null, "No value (NULL)");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { keep = false }
+                        if ui.button("Review change").clicked() { let v = if *null { "NULL".into() } else { inspect::text(value) }; next = Some(self.sql_confirm(format!("{head}{v}{tail}"))) }
+                    });
+                }
+                Dialog::AppFile { path, text, was } => {
+                    ui.set_width(720.0);
+                    ui.heading(path.as_str());
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(20).desired_width(f32::INFINITY)));
+                    ui.horizontal(|ui| {
+                        if ui.button("Close").clicked() { keep = false }
+                        if ui.add_enabled(text != was, egui::Button::new("Write to device…")).clicked() { next = Some(Dialog::Confirm { title: "Replace this file on the device?".into(), detail: format!("{path}\n\nA running app may not notice, or may write over it. Close the app first if the file holds its settings."), go: "Replace".into(), act: Change::Write(path.clone(), text.clone().into_bytes()) }) }
+                    });
+                }
                 Dialog::Servers => {
                     ui.heading("Code analysis");
                     ui.label("Shows errors while you type, and makes completion, usages, rename and fixes exact. It uses separate programs, which take much more memory than FerroStudio itself.");
@@ -989,4 +1152,20 @@ fn flame(ui: &mut egui::Ui, root: &Node, zoom: &mut Vec<usize>) {
         if resp.clicked() { *zoom = path }
         resp.on_hover_text(format!("{}\n{:.1}% of this thread, {:.1}% in itself", n.name, n.total as f32 / root.total as f32 * 100.0, n.own as f32 / root.total as f32 * 100.0));
     }
+}
+
+fn view_tree(ui: &mut egui::Ui, v: &inspect::View, at: &mut Vec<usize>, sel: &[usize], show: bool, pick: &mut Option<Vec<usize>>) {
+    let id = v.id.rsplit('/').next().unwrap_or("");
+    let mut t = v.class.rsplit('.').next().unwrap_or("").to_string();
+    if !id.is_empty() { t += &format!("  #{id}") }
+    let words = if v.text.is_empty() { &v.desc } else { &v.text };
+    if !words.is_empty() { t += &format!("  \"{}\"", words.chars().take(40).collect::<String>().replace('\n', " ")) }
+    let on = at == sel;
+    ui.horizontal(|ui| {
+        ui.add_space(at.len() as f32 * 12.0);
+        let r = ui.selectable_label(on, t);
+        if on && show { r.scroll_to_me(Some(egui::Align::Center)) }
+        if r.clicked() { *pick = Some(at.clone()) }
+    });
+    for (i, k) in v.kids.iter().enumerate() { at.push(i); view_tree(ui, k, at, sel, show, pick); at.pop(); }
 }

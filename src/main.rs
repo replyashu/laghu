@@ -5,6 +5,7 @@ mod classfile;
 mod complete;
 mod debug;
 mod editor;
+mod inspect;
 mod layout;
 mod logcat;
 mod lsp;

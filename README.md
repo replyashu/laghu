@@ -25,6 +25,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 | Run | Install and launch on a phone or emulator, Logcat with level, text and app filters |
 | Debug | Breakpoints in Kotlin and Java, step over, into and out, pause, call stack, threads, variables, watches, pause on crashes, attach to a running app |
 | Profile | Live CPU, memory and network graphs, CPU recording with a flame chart, memory dumps that name leaked activities and what keeps them. Recording and dumps need a debug build |
+| Inspect | The views on screen over a screenshot, the private files of the app, and its SQLite databases with editing and SQL. Files and databases need a debug build, and every change asks first |
 | Release | Create a signing key, build a signed APK or app bundle (Build, then Build signed release) |
 | Devices | List devices, create and start emulators, take screenshots |
 | Layouts | Live XML layout preview (approximate), click a view to jump to its code |
@@ -38,7 +39,7 @@ Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroSt
 - Compose preview, and drag-and-drop layout editing
 - Kotlin and Java analysis without a separate download. Until one is installed, completion reads declarations and class files, so it cannot infer every type, and errors appear after a build
 - Refactoring beyond renaming and what a language server offers as a fix
-- Database, network and layout inspectors
+- Inspecting network requests and background work, a 3D view of layouts, and live updates in the inspectors. Compose screens show their accessible parts, not each composable
 - Mouse clicks inside terminal programs, and tabs with a real terminal on Windows, which keeps a simple command runner
 
 Files of several thousand lines open and edit fine, but use a few hundred MB of memory while they are open.
@@ -84,7 +85,7 @@ Signed files go to the module's `release` folder. Passwords are passed to Google
 
 ## Code layout
 
-`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
+`app.rs` holds state and the main window, `panels.rs` the side bar, tool panes and dialogs, and `editor.rs` the text editor. `project.rs` reads Gradle files and indexes symbols, `classfile.rs` reads `android.jar` and cached libraries, and `complete.rs` turns both into suggestions. `debug.rs` speaks the Java debug protocol (JDWP) to the app. `lsp.rs` talks to language servers. `inspect.rs` reads screens, files and databases of a running app. `profile.rs` reads CPU samples and memory dumps. `sign.rs` makes keys and signs releases. `layout.rs` draws the XML preview. `templates.rs` holds the new-project files and their version numbers.
 
 Three tests need a built sample app, two of them also an emulator, and are skipped by default: `debugs_on_android`, `debugging_through_the_window` and `signing_through_the_window`. Their comments say what to set.
 
