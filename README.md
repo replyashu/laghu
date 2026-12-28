@@ -11,6 +11,8 @@ You need Rust 1.95 or newer.
     ./packaging/macos.sh            # macOS: makes dist/FerroStudio.app
     cargo build --release           # Linux or Windows: target/release/ferrostudio
 
+The macOS script leaves only the app behind. Running `cargo build` or `cargo test` yourself creates a large `target` folder, which `cargo clean` removes.
+
 Building Android apps also needs a JDK (17 or newer) and an Android SDK. FerroStudio finds existing copies, including the JDK inside Android Studio. If there is no SDK, the SDK panel can download one on macOS and Linux.
 
 ## What works

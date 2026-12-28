@@ -2,11 +2,16 @@
 # Builds FerroStudio.app into dist/. Needs Rust 1.95 or newer and Xcode's command-line tools.
 set -eu
 cd "$(dirname "$0")/.."
+# Cargo's working files take about a gigabyte, so they go to a temporary folder that is removed at the end, also after an error.
+CARGO_TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ferrostudio-build.XXXXXX")
+export CARGO_TARGET_DIR
+trap 'rm -rf "$CARGO_TARGET_DIR"' EXIT
+trap 'exit 1' HUP INT TERM
 cargo build --release --locked
 app=dist/FerroStudio.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/ferrostudio "$app/Contents/MacOS/"
+cp "$CARGO_TARGET_DIR/release/ferrostudio" "$app/Contents/MacOS/"
 cp packaging/icon.icns "$app/Contents/Resources/"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$app/Contents/Info.plist" <<EOF

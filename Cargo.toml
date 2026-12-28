@@ -18,6 +18,11 @@ vt100 = "0.18"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Keeps target/ small. Also used by cargo test.
+[profile.dev]
+debug = false
+incremental = false
+
 [profile.release]
 opt-level = "s"
 lto = true
