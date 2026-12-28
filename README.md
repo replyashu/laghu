@@ -71,10 +71,12 @@ On a Mac keyboard, F7 to F9 need the fn key unless function keys are set as stan
 
 Choose Tools, then Code analysis. FerroStudio can use two servers, each optional:
 
-- Kotlin, by JetBrains: a 371 MB download. It is an early version, and parts of it are not open source.
-- Java, by Eclipse: a 51 MB download, open source under EPL 2.0. It needs JDK 25 or newer.
+- Kotlin, by JetBrains: a 371 MB download that takes 1.1 GB on disk, and about 2 GB of memory while it runs. It is an early version, and parts of it are not open source.
+- Java, by Eclipse: a 51 MB download, open source under EPL 2.0, and about 1 GB of memory while it runs. It needs JDK 25 or newer. It also uses JDK 21, 17 or 25 to read the Gradle project, if one is installed.
 
-Downloads are checked against their published SHA-256 and kept in FerroStudio's settings folder. A `kotlin-lsp` or `jdtls` already on the PATH works too. Analysis runs the project's Gradle build files, so it is turned on for each project separately. The servers use much more memory than FerroStudio itself.
+Downloads are checked against their published SHA-256 and kept in FerroStudio's settings folder. The Kotlin server also keeps an index in the system's cache folder, under JetBrains/IntelliJServer. A `kotlin-lsp` or `jdtls` already on the PATH works too. Analysis runs the project's Gradle build files, so it is turned on for each project separately.
+
+Java code sees `R` and the project's Kotlin classes only after a build. Each server renames within its own language, so check the other one after renaming something that both use.
 
 ## Signing
 

@@ -132,11 +132,11 @@ pub fn files(e: &J) -> Vec<(PathBuf, Vec<J>)> {
 
 // ---- The client ----
 
-pub enum Ask { Init, Complete { path: PathBuf, at: usize }, Resolve(PathBuf, usize), Hover(PathBuf, usize), Definition, References, Rename(String), Actions, ResolveAction, Pull(PathBuf), Format(PathBuf), Quiet }
+pub enum Ask { Init, Complete { path: PathBuf, at: usize }, Resolve(PathBuf, usize, Option<J>), Again(PathBuf, usize, J), Hover(PathBuf, usize), Definition, References, Rename(String), Actions, ResolveAction, Pull(PathBuf), Format(PathBuf), Quiet }
 /// What the window should do about a message.
 #[derive(Debug)]
 pub enum Out {
-    Ready, Items(PathBuf, usize, Vec<Item>), Extra(PathBuf, usize, Vec<J>), Hover(PathBuf, usize, String), Goto(Vec<(PathBuf, usize, usize)>), Refs(Vec<(PathBuf, usize, usize)>),
+    Ready, Items(PathBuf, usize, Vec<Item>), Extra(PathBuf, usize, Vec<J>), Again(PathBuf, usize, J), Hover(PathBuf, usize, String), Goto(Vec<(PathBuf, usize, usize)>), Refs(Vec<(PathBuf, usize, usize)>),
     /// A rename to look over first, with its title.
     Preview(String, J), Edit(J), Actions(Vec<J>), Failed(String),
 }
@@ -165,7 +165,7 @@ fn frame(j: &J) -> Vec<u8> { let mut s = String::new(); j.write(&mut s); format!
 
 impl Server {
     /// Talks to a server over any pair of streams. `got` receives each message, and None when the server ends.
-    pub fn over(r: impl Read + Send + 'static, mut w: impl Write + Send + 'static, root: &Path, lang: &'static str, got: impl Fn(Option<J>) + Send + 'static) -> Server {
+    pub fn over(r: impl Read + Send + 'static, mut w: impl Write + Send + 'static, root: &Path, lang: &'static str, options: J, got: impl Fn(Option<J>) + Send + 'static) -> Server {
         let (tx, rx) = channel::<J>();
         std::thread::spawn(move || for j in rx { if w.write_all(&frame(&j)).and_then(|_| w.flush()).is_err() { break } });
         std::thread::spawn(move || { let mut r = BufReader::new(r); while let Some(j) = read_message(&mut r) { got(Some(j)) } got(None) });
@@ -183,7 +183,7 @@ impl Server {
             ("window", obj([("workDoneProgress", true.into())])),
         ]);
         let id = s.id(Ask::Init);
-        let _ = s.tx.send(request(id, "initialize", obj([("processId", (std::process::id() as usize).into()), ("clientInfo", obj([("name", "FerroStudio".into())])), ("rootUri", uri(root).into()), ("workspaceFolders", J::Arr(vec![folder])), ("capabilities", caps)])));
+        let _ = s.tx.send(request(id, "initialize", obj([("processId", (std::process::id() as usize).into()), ("clientInfo", obj([("name", "FerroStudio".into())])), ("rootUri", uri(root).into()), ("workspaceFolders", J::Arr(vec![folder])), ("capabilities", caps), ("initializationOptions", options)])));
         s
     }
     pub fn start(c: &crate::proc::Cmd, root: &Path, lang: &'static str, got: impl Fn(Option<J>) + Send + 'static) -> Result<Server, String> {
@@ -193,7 +193,7 @@ impl Server {
         #[cfg(unix)]
         { use std::os::unix::process::CommandExt; k.process_group(0); }
         let mut child = k.spawn().map_err(|e| format!("Could not start {}: {e}", c.program.display()))?;
-        let mut s = Server::over(child.stdout.take().unwrap(), child.stdin.take().unwrap(), root, lang, got);
+        let mut s = Server::over(child.stdout.take().unwrap(), child.stdin.take().unwrap(), root, lang, options(lang), got);
         s.child = Some(child);
         Ok(s)
     }
@@ -242,7 +242,7 @@ impl Server {
         self.sync(p, text, true);
         let mut v = self.here(p, at);
         let m = match &a {
-            Ask::Complete { .. } => "completion", Ask::Hover(..) => "hover", Ask::Definition => "definition",
+            Ask::Complete { .. } | Ask::Again(..) => "completion", Ask::Hover(..) => "hover", Ask::Definition => "definition",
             Ask::References => { v.push(("context".into(), obj([("includeDeclaration", true.into())]))); "references" }
             Ask::Rename(n) => { v.push(("newName".into(), n.as_str().into())); "rename" }
             Ask::Format(_) => { v.truncate(1); v.push(("options".into(), obj([("tabSize", 4.into()), ("insertSpaces", true.into())]))); "formatting" }
@@ -258,7 +258,7 @@ impl Server {
         };
         self.ask(a, &format!("textDocument/{m}"), J::Obj(v))
     }
-    pub fn resolve(&mut self, p: &Path, line: usize, raw: J) { if self.can("completionProvider.resolveProvider") { self.ask(Ask::Resolve(p.into(), line), "completionItem/resolve", raw) } }
+    pub fn resolve(&mut self, p: &Path, line: usize, raw: J) { if self.can("completionProvider.resolveProvider") { self.ask(Ask::Resolve(p.into(), line, Some(raw.clone())), "completionItem/resolve", raw) } }
     /// Carries out a chosen fix. Returns its edit if it came with one.
     pub fn run_action(&mut self, a: J) -> Option<J> {
         if a.at("edit").some() { let c = a.at("command").clone(); self.command(&c); return Some(a.at("edit").clone()) }
@@ -280,7 +280,8 @@ impl Server {
         let r = m.at("result");
         if m.at("error").some() {
             let e = m.at("error.message").str().to_string();
-            return match a { Ask::Init => vec![Out::Failed(format!("Code analysis could not start: {e}"))], Ask::Rename(_) | Ask::Format(_) => vec![Out::Failed(e)], Ask::Definition => vec![Out::Goto(vec![])], Ask::References => vec![Out::Refs(vec![])], _ => vec![] };
+            return match a { // A server may forget a list once it is asked for the next one.
+                Ask::Resolve(p, line, Some(raw)) => vec![Out::Again(p, line, raw)], Ask::Init => vec![Out::Failed(format!("Code analysis could not start: {e}"))], Ask::Rename(_) | Ask::Format(_) => vec![Out::Failed(e)], Ask::Definition => vec![Out::Goto(vec![])], Ask::References => vec![Out::Refs(vec![])], _ => vec![] };
         }
         match a {
             Ask::Init => {
@@ -291,8 +292,16 @@ impl Server {
                 if self.can("diagnosticProvider") { for p in self.docs.keys().cloned().collect::<Vec<_>>() { self.pull(p) } }
                 vec![Out::Ready]
             }
-            Ask::Complete { path, at } => { let v = if let J::Arr(v) = r { v } else { r.at("items").arr() }; vec![Out::Items(path, at, v.iter().take(400).map(item).collect())] }
-            Ask::Resolve(p, line) => { let e: Vec<J> = above(r, line); if e.is_empty() { vec![] } else { vec![Out::Extra(p, line, e)] } }
+            Ask::Complete { path, at } => { let v = if let J::Arr(v) = r { v } else { r.at("items").arr() }; // The server's own order decides between names that match equally well.
+                let mut v: Vec<&J> = v.iter().collect();
+                v.sort_by_key(|i| Some(i.at("sortText").str()).filter(|s| !s.is_empty()).unwrap_or(i.at("label").str()));
+                vec![Out::Items(path, at, v.into_iter().take(400).map(item).collect())] }
+            Ask::Again(p, line, raw) => {
+                let v = if let J::Arr(v) = r { v } else { r.at("items").arr() };
+                if let Some(i) = v.iter().find(|i| i.at("label").str() == raw.at("label").str() && i.at("detail").str() == raw.at("detail").str()) { self.ask(Ask::Resolve(p, line, None), "completionItem/resolve", i.clone()) }
+                vec![]
+            }
+            Ask::Resolve(p, line, _) => { let e: Vec<J> = above(r, line); if e.is_empty() { vec![] } else { vec![Out::Extra(p, line, e)] } }
             Ask::Hover(p, at) => { let t = plain(r.at("contents")); if t.is_empty() { vec![] } else { vec![Out::Hover(p, at, t)] } }
             Ask::Definition => vec![Out::Goto(places(r))],
             Ask::References => vec![Out::Refs(places(r))],
@@ -364,14 +373,14 @@ fn places(r: &J) -> Vec<(PathBuf, usize, usize)> {
 /// Hover text without Markdown code fences.
 fn plain(c: &J) -> String {
     let s = match c { J::Arr(v) => v.iter().map(plain).collect::<Vec<_>>().join("\n"), J::Str(s) => s.clone(), o => o.at("value").str().into() };
-    s.lines().filter(|l| !l.trim_start().starts_with("```") && l.trim() != "---").collect::<Vec<_>>().join("\n").trim().chars().take(1500).collect()
+    s.lines().filter(|l| !l.trim_start().starts_with("```") && l.trim() != "---" && !l.starts_with("Source: *[")).collect::<Vec<_>>().join("\n").trim().chars().take(1500).collect()
 }
 
 // ---- Which servers exist ----
 
 pub struct Kind { pub lang: &'static str, pub name: &'static str, pub note: &'static str, pub mb: usize }
 pub const KINDS: [Kind; 2] = [
-    Kind { lang: "kotlin", name: "Kotlin, by JetBrains", note: "An early version. Free to use, but parts of it are not open source.", mb: 371 },
+    Kind { lang: "kotlin", name: "Kotlin, by JetBrains", note: "An early version. Takes 1.1 GB on disk. Free to use, but parts of it are not open source.", mb: 371 },
     Kind { lang: "java", name: "Java, by Eclipse", note: "Open source (EPL 2.0). Needs JDK 25 or newer.", mb: 51 },
 ];
 pub fn home(lang: &str) -> PathBuf { crate::app::Config::dir().join("servers").join(lang) }
@@ -381,6 +390,18 @@ fn below(d: &Path, depth: usize, ok: &dyn Fn(&Path) -> bool) -> Option<PathBuf> 
     let mut v: Vec<PathBuf> = std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).collect();
     v.sort();
     v.iter().find(|p| ok(p)).cloned().or_else(|| if depth == 0 { None } else { v.iter().filter(|p| p.is_dir()).find_map(|p| below(p, depth - 1, ok)) })
+}
+/// Settings the Java server needs for Android projects.
+fn options(lang: &str) -> J {
+    if lang != "java" { return obj([]) }
+    // The server's own support for Android stops at older Gradle plugins, so it gets a script that describes the modules.
+    let script = crate::app::Config::dir().join("servers/android.gradle");
+    let mut g = vec![];
+    if std::fs::create_dir_all(script.parent().unwrap()).and_then(|_| std::fs::write(&script, include_str!("android.gradle"))).is_ok() { g.push(("arguments".into(), J::Arr(vec!["--init-script".into(), script.display().to_string().into()]))) }
+    // The server needs a newer JDK than many versions of Gradle can run on.
+    if let Some(j) = crate::sdk::gradle_jdk() { g.push(("java".into(), obj([("home", j.display().to_string().into())]))) }
+    let v = vec![("import".into(), obj([("gradle", J::Obj(g))]))];
+    obj([("settings", obj([("java", J::Obj(v))]))])
 }
 /// The command that starts a server, if it is installed here or on the PATH.
 pub fn command(lang: &str, t: &crate::sdk::Tools, root: &Path) -> Option<crate::proc::Cmd> {
@@ -392,7 +413,7 @@ pub fn command(lang: &str, t: &crate::sdk::Tools, root: &Path) -> Option<crate::
     let Some(jar) = below(&home(lang), 2, &|p| p.is_file() && p.file_name().is_some_and(|f| { let f = f.to_string_lossy(); f.starts_with("org.eclipse.equinox.launcher_") && f.ends_with(".jar") })) else { return c(on_path("jdtls")?, &["-data", &data]) };
     let os = match (cfg!(target_os = "macos"), cfg!(windows), cfg!(target_arch = "aarch64")) { (true, _, true) => "config_mac_arm", (true, ..) => "config_mac", (_, true, _) => "config_win", (_, _, true) => "config_linux_arm", _ => "config_linux" };
     let conf = jar.parent()?.parent()?.join(os).display().to_string();
-    c(t.jdk.as_ref()?.join("bin/java"), &["-Declipse.application=org.eclipse.jdt.ls.core.id1", "-Dosgi.bundles.defaultStartLevel=4", "-Declipse.product=org.eclipse.jdt.ls.core.product", "-Xmx1G", "--add-modules=ALL-SYSTEM", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-jar", &jar.display().to_string(), "-configuration", &conf, "-data", &data])
+    c(t.jdk.as_ref()?.join("bin/java"), &["-Declipse.application=org.eclipse.jdt.ls.core.id1", "-Dosgi.bundles.defaultStartLevel=4", "-Declipse.product=org.eclipse.jdt.ls.core.product", "-Xmx1G", "-Djava.import.generatesMetadataFilesAtProjectRoot=false", "--add-modules=ALL-SYSTEM", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-jar", &jar.display().to_string(), "-configuration", &conf, "-data", &data])
 }
 /// Downloads a pinned release, checks its published SHA-256, and unpacks it.
 pub fn install_script(lang: &str) -> String {

@@ -159,6 +159,8 @@ impl Buffer {
         let c = (self.cursor + chars(&self.text)).saturating_sub(before);
         self.set_cursor(ctx, c, c);
     }
+    #[cfg(test)]
+    pub fn choices(&self) -> Vec<(String, bool, Option<String>)> { self.popup.iter().flat_map(|p| p.items.iter().take(5).map(|i| (i.label.clone(), i.remote.is_some(), i.import.clone()))).collect() }
     pub fn cursor_byte(&self) -> usize { byte(&self.text, self.cursor) }
     /// Takes completions the server found for byte offset `at`, unless the person has moved on.
     pub fn offer(&mut self, at: usize, items: Vec<Item>, ix: &Index, lib: &Library) {

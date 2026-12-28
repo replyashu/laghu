@@ -47,6 +47,7 @@ pub struct Config { pub recents: Vec<PathBuf>, pub sdk: Option<PathBuf>, pub jdk
 impl Config {
     fn path() -> PathBuf {
         // Tests must not touch the person's own settings.
+        if cfg!(test) && let Some(d) = std::env::var_os("FS_HOME") { return PathBuf::from(d).join("settings.conf") }
         if cfg!(test) { return std::env::temp_dir().join(format!("fs-settings-{}/settings.conf", std::process::id())) }
         let base = if cfg!(target_os = "macos") { sdk::home().join("Library/Application Support") } else { std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(sdk::home().join(".config")) };
         base.join("ferrostudio/settings.conf")
@@ -1000,6 +1001,11 @@ impl App {
                     if let Some(b) = self.buffers.iter_mut().find(|b| b.path == p) { b.offer(at, v, ix, &self.lib) }
                 }
                 Out::Extra(p, line, e) => { let c = self.ctx.clone(); if let Some(b) = self.buffers.iter_mut().find(|b| b.path == p) { b.extra(&c, line, &e) } }
+                Out::Again(p, line, raw) => if let Some(b) = self.buffers.iter().find(|b| b.path == p) && let Some(s) = self.lsp.get_mut(lang) {
+                    let name = [raw.at("textEdit.newText"), raw.at("insertText"), raw.at("label")].into_iter().map(|n| n.str()).find(|n| !n.is_empty()).unwrap_or("").to_string();
+                    let from: usize = b.text.split_inclusive('\n').take(line).map(str::len).sum();
+                    if let Some(i) = b.text[from..].lines().next().and_then(|l| l.find(&name)) { s.query(Ask::Again(p, line, raw), &b.path, &b.text, from + i + name.len()) }
+                },
                 Out::Hover(p, at, t) => if let Some(b) = self.buffers.iter_mut().find(|b| b.path == p) { b.tell(at, t) },
                 Out::Goto(v) => match v.into_iter().next() { Some((p, l, c)) => self.open_file(&p, Some((l, c))), None => self.goto_by_name() },
                 Out::Refs(v) => {
@@ -1312,7 +1318,7 @@ mod tests {
         use crate::lsp::{J, obj};
         use std::io::{BufRead, BufReader, Read, Write};
         let (mut r, mut w) = (BufReader::new(s.try_clone().unwrap()), s);
-        let mut text = String::new();
+        let (mut text, mut refused) = (String::new(), false);
         let at = |t: &str, what: &str| { let i = t.find(what).unwrap_or(0); obj([("start", lsp::pos(t, i)), ("end", lsp::pos(t, i + what.len()))]) };
         let mut send = move |j: J| { let mut o = String::new(); j.write(&mut o); write!(w, "Content-Length: {}\r\n\r\n{o}", o.len()).unwrap() };
         loop {
@@ -1336,6 +1342,7 @@ mod tests {
                     continue
                 }
                 "textDocument/completion" => obj([("isIncomplete", false.into()), ("items", J::Arr(vec![obj([("label", "remoteThing".into()), ("detail", "from the server".into())]), obj([("label", "zebra".into())])]))]),
+                "completionItem/resolve" if !refused => { refused = true; send(obj([("jsonrpc", "2.0".into()), ("id", m.at("id").clone()), ("error", obj([("code", 1.into()), ("message", "stale".into())]))])); continue }
                 "completionItem/resolve" => obj([("label", "remoteThing".into()), ("additionalTextEdits", J::Arr(vec![edit(obj([("start", obj([("line", 1.into()), ("character", 0.into())])), ("end", obj([("line", 1.into()), ("character", 0.into())]))]), "import far.remoteThing\n")]))]),
                 "textDocument/hover" => obj([("contents", obj([("kind", "markdown".into()), ("value", "```kotlin\nval greeting: String\n```".into())]))]),
                 "textDocument/references" => J::Arr(vec![obj([("uri", u), ("range", at(&text, "done"))])]),
@@ -1355,7 +1362,7 @@ mod tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         std::thread::spawn(move || stand_in(b));
         let (tx, turn) = (w.app.tx.clone(), w.app.lsp_turn);
-        w.app.lsp.insert("kotlin", lsp::Server::over(a.try_clone().unwrap(), a, &root, "kotlin", move |m| { let _ = tx.send(Msg::Lsp("kotlin", turn, m)); }));
+        w.app.lsp.insert("kotlin", lsp::Server::over(a.try_clone().unwrap(), a, &root, "kotlin", J::Null, move |m| { let _ = tx.send(Msg::Lsp("kotlin", turn, m)); }));
         w.app.open_file(&f, Some((6, 5)));
         w.until("ready", |w| w.app.lsp["kotlin"].ready);
         // Typing: an error appears, with completions from the server.
@@ -1490,5 +1497,130 @@ mod tests {
         assert_eq!(sh("ls /data/local/tmp | grep ferrostudio"), "");
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(sh("ps -A -o ARGS | grep '[p]idof dev.ferrostudio'").trim(), "");
+    }
+
+    /// Presses both Download buttons. Run with FS_HOME set to an empty folder.
+    #[test] #[ignore] fn downloading_the_servers() {
+        let home = PathBuf::from(std::env::var("FS_HOME").unwrap());
+        let mut w = open(Path::new(&std::env::var("FS_ROOT").unwrap()));
+        for (lang, mb) in [("java", 51), ("kotlin", 371)] {
+            w.app.dialog = Some(Dialog::Servers);
+            for _ in 0..3 { w.frame(vec![]) }
+            let (x, y) = w.find(&format!("Download ({mb} MB)")); w.click(x, y);
+            let t = Instant::now();
+            assert!(w.app.jobs.values().any(|(j, _)| matches!(j, Work::Sdk { .. })));
+            while w.app.jobs.values().any(|(j, _)| matches!(j, Work::Sdk { .. })) { assert!(t.elapsed() < Duration::from_secs(540)); std::thread::sleep(Duration::from_millis(100)); w.frame(vec![]) }
+            println!("{lang}: {:?}\n{}", t.elapsed(), w.app.sdk_out.lines.iter().filter(|l| !l.contains('%')).cloned().collect::<Vec<_>>().join("\n"));
+            assert!(home.join("servers").join(lang).is_dir());
+            assert!(lsp::command(lang, &w.app.tools, Path::new("/x")).is_some(), "{lang} has no way to start");
+        }
+    }
+
+    /// Uses every feature with the real servers on a scratch Android project. Run with FS_HOME, FS_ROOT and FS_LANG set.
+    #[test] #[ignore] fn real_servers_through_the_window() {
+        let root = PathBuf::from(std::env::var("FS_ROOT").unwrap()).canonicalize().unwrap();
+        let lang: &'static str = if std::env::var("FS_LANG").unwrap() == "java" { "java" } else { "kotlin" };
+        let dir = root.join("app/src/main/java/dev/ferrostudio/scratch");
+        let (file, other, sym, new, doc) = if lang == "java" { ("Store.java", "Basket.java", "itemCount", "amountHeld", "Counts what") } else { ("Checkout.kt", "Cart.kt", "totalPrice", "sumPrice", "Adds up") };
+        let mut w = open(&root);
+        let start = Instant::now();
+        let mut bad = vec![];
+        w.app.start_analysis();
+        w.app.lsp.retain(|l, _| *l == lang);
+        assert!(w.app.lsp.contains_key(lang), "{:?}", w.app.note.as_ref().map(|n| &n.0));
+        // Without the built-in index, only the server can answer.
+        let blind = |w: &mut Win| if let Some(p) = &mut w.app.project { p.index.symbols.clear() };
+        let reach = |w: &mut Win, secs: u64, f: &mut dyn FnMut(&mut Win) -> bool| { let t = Instant::now(); loop { w.frame(vec![]); if f(w) { return Some(t.elapsed()) } if t.elapsed() > Duration::from_secs(secs) { return None } std::thread::sleep(Duration::from_millis(30)) } };
+        let mut say = |name: &str, r: Option<Duration>, more: String| { println!("{} {name} {:?} {more}", if r.is_some() { "PASS" } else { "FAIL" }, r.unwrap_or_default()); if r.is_none() { bad.push(name.to_string()) } };
+        let put = |w: &mut Win, f: &Path, line: usize, col: usize| { w.app.open_file(f, Some((line, col))); w.frame(vec![]); w.frame(vec![]) };
+        put(&mut w, &dir.join(file), 7, 1);
+        let r = reach(&mut w, 60, &mut |w| w.app.lsp.get(lang).is_none_or(|s| s.ready));
+        say("start", r.filter(|_| w.app.lsp.contains_key(lang)), String::new());
+        let clean = w.app.buffers[w.app.active].text.clone();
+        let col = clean.lines().nth(6).unwrap().find(sym).unwrap() + 3;
+        let mut asked = Instant::now() - Duration::from_secs(9);
+        let r = reach(&mut w, 90, &mut |w| {
+            blind(w);
+            if w.app.buffers[w.app.active].path.ends_with(other) { return true }
+            if asked.elapsed() > Duration::from_secs(2) { asked = Instant::now(); put(w, &dir.join(file), 7, col); w.app.goto_definition() }
+            false
+        });
+        say("definition", r, format!("{:?} after {:?} in all, note {:?}", w.app.buffers[w.app.active].line_col(), start.elapsed(), w.app.note.as_ref().map(|n| &n.0)));
+        assert!(w.app.buffers[w.app.active].path.ends_with(other), "the server does not understand the project");
+        put(&mut w, &dir.join(file), 7, col);
+        let r = reach(&mut w, 60, &mut |w| w.app.lsp[lang].problems(&dir.join(file)).is_empty());
+        say("no false errors", r, format!("{:?}", w.app.all_problems()));
+        // A screen that uses AndroidX, generated resources, a library module and, from Java, a Kotlin class.
+        if lang == "java" {
+            let f = dir.join("Screen.java");
+            put(&mut w, &f, 12, 1);
+            reach(&mut w, 6, &mut |_| false);
+            let r = reach(&mut w, 20, &mut |w| w.app.lsp[lang].problems(&f).iter().all(|p| !p.error));
+            say("Android screen has no false errors", r, format!("{:?}", w.app.lsp[lang].problems(&f).iter().map(|p| (&p.msg, p.line)).collect::<Vec<_>>()));
+        }
+        // Hover, read straight from the server's answer.
+        let (f, t) = (dir.join(file), clean.clone());
+        let at = t.find(if lang == "java" { "Basket();" } else { "Cart()" }).unwrap() + 1;
+        w.app.lsp.get_mut(lang).unwrap().query(Ask::Hover(f.clone(), at), &f, &t, at);
+        let (mut hover, end) = (String::new(), Instant::now() + Duration::from_secs(20));
+        while hover.is_empty() && Instant::now() < end { if let Ok(Msg::Lsp(_, _, Some(m))) = w.app.rx.recv_timeout(Duration::from_millis(100)) { for o in w.app.lsp.get_mut(lang).unwrap().handle(m) { if let Out::Hover(_, _, t) = o { hover = t } } } }
+        say("hover", hover.contains(doc).then_some(Duration::ZERO), format!("{hover:?}"));
+        // Typing.
+        let typed = |w: &mut Win, t: &str| for c in t.chars() { w.frame(vec![egui::Event::Text(c.into())]) };
+        put(&mut w, &f, 12, 9);
+        typed(&mut w, "undefinedThing()");
+        let r = reach(&mut w, 40, &mut |w| w.app.all_problems().iter().any(|p| p.line == 12 && p.file == f));
+        say("error while typing", r, format!("{:?}", w.app.all_problems().iter().map(|p| (&p.msg, p.line)).collect::<Vec<_>>()));
+        w.app.buffers[w.app.active].text = clean.clone();
+        let r = reach(&mut w, 40, &mut |w| w.app.all_problems().iter().all(|p| p.line != 12 || p.file != f));
+        say("error clears", r, String::new());
+        put(&mut w, &f, 12, 9);
+        typed(&mut w, "AtomicInteg");
+        let r = reach(&mut w, 40, &mut |w| w.text.contains("AtomicInteger"));
+        println!("popup {:?}", w.app.buffers[w.app.active].choices());
+        w.key(Key::Enter, M::NONE);
+        let r = r.and_then(|_| reach(&mut w, 20, &mut |w| w.app.buffers[w.app.active].text.contains("import java.util.concurrent.atomic.AtomicInteger")));
+        say("completion with import", r, w.app.buffers[w.app.active].text.lines().filter(|l| l.contains("Atomic")).collect::<Vec<_>>().join(" | "));
+        // A quick fix.
+        w.app.buffers[w.app.active].text = clean.clone();
+        put(&mut w, &f, 12, 9);
+        typed(&mut w, if lang == "java" { "AtomicInteger q = null;" } else { "val q = AtomicInteger(1)" });
+        w.key(Key::Escape, M::NONE);
+        reach(&mut w, 40, &mut |w| w.app.all_problems().iter().any(|p| p.line == 12 && p.msg.contains("AtomicInteger")));
+        put(&mut w, &f, 12, if lang == "java" { 12 } else { 20 });
+        w.app.fixes();
+        let r = reach(&mut w, 20, &mut |w| matches!(&w.app.dialog, Some(Dialog::Fixes(_))));
+        let mut titles = vec![];
+        let r = r.and_then(|_| { let Some(Dialog::Fixes(v)) = w.app.dialog.take() else { return None }; titles = v.iter().map(|a| a.at("title").str().to_string()).collect(); let a = v.iter().find(|a| a.at("title").str().to_lowercase().contains("import"))?.clone(); w.app.run_fix(a); reach(&mut w, 20, &mut |w| w.app.buffers[w.app.active].text.contains("import java.util.concurrent.atomic.AtomicInteger")) });
+        say("quick fix", r, format!("{titles:?}"));
+        w.app.dialog = None;
+        // Formatting.
+        let ugly = if lang == "java" { clean.replace("int n = basket", "int   n=basket") } else { clean.replace("val sum = cart", "val   sum=cart") };
+        w.app.buffers[w.app.active].text = ugly.clone();
+        put(&mut w, &f, 7, col);
+        w.app.format_file();
+        let good = if lang == "java" { "int n = basket" } else { "val sum = cart" };
+        let r = reach(&mut w, 30, &mut |w| w.app.buffers[w.app.active].text.contains(good));
+        say("format", r, String::new());
+        w.app.buffers[w.app.active].text = clean.clone();
+        put(&mut w, &f, 7, col);
+        w.app.search.hits.clear();
+        w.app.usages();
+        let r = reach(&mut w, 40, &mut |w| w.app.search.hits.len() >= 2);
+        say("usages", r, format!("{:?}", w.app.search.hits.iter().map(|h| (h.file.file_name().unwrap(), h.line)).collect::<Vec<_>>()));
+        put(&mut w, &f, 7, col);
+        w.app.send_rename(new.into(), &f, w.app.buffers[w.app.active].cursor_byte());
+        let r = reach(&mut w, 40, &mut |w| matches!(&w.app.dialog, Some(Dialog::Edits { .. })));
+        let mut names = vec![];
+        let r = r.filter(|_| { let Some(Dialog::Edits { files, .. }) = w.app.dialog.take() else { return false }; names = files.iter().map(|f| f.0.file_name().unwrap().to_owned()).collect(); names.len() == 2 && files.iter().all(|f| f.2.contains(new) && !f.2.contains(sym)) });
+        say("rename preview", r, format!("{names:?} {:?}", w.app.note.as_ref().map(|n| &n.0)));
+        let pid = w.app.lsp[lang].child.as_ref().unwrap().id();
+        let ps = crate::proc::Cmd::new("/bin/ps", &["-axo", "pgid=,pid=,rss=,comm="]).output().unwrap();
+        println!("memory: {:?}", ps.lines().filter(|l| l.split_whitespace().next() == Some(&pid.to_string())).collect::<Vec<_>>());
+        w.app.stop_analysis();
+        std::thread::sleep(Duration::from_secs(3));
+        let ps = crate::proc::Cmd::new("/bin/ps", &["-axo", "pgid=,pid=,rss=,comm="]).output().unwrap();
+        say("stops", (!ps.lines().any(|l| l.split_whitespace().next() == Some(&pid.to_string()))).then_some(Duration::ZERO), String::new());
+        assert!(bad.is_empty(), "failed: {bad:?}");
     }
 }

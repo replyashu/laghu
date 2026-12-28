@@ -1,0 +1,46 @@
+// Written by FerroStudio. Tells the Java language server about the sources and libraries of Android modules.
+// It is passed on the command line and changes nothing in the project.
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.plugins.ide.eclipse.model.Library
+import org.gradle.plugins.ide.eclipse.model.ProjectDependency
+import org.gradle.plugins.ide.eclipse.model.SourceFolder
+import org.gradle.plugins.ide.eclipse.model.internal.FileReferenceFactory
+
+allprojects { p ->
+    p.afterEvaluate {
+        if (!p.plugins.hasPlugin('com.android.application') && !p.plugins.hasPlugin('com.android.library')) return
+        p.pluginManager.apply('eclipse')
+        p.eclipse.classpath.downloadSources = false
+        p.eclipse.classpath.file.whenMerged { cp ->
+            def jars = new LinkedHashSet<File>()
+            try { jars.addAll(p.extensions.getByName('androidComponents').sdkComponents.bootClasspath.get()*.asFile) }
+            catch (Exception e) { try { jars.addAll(p.extensions.getByName('android').bootClasspath) } catch (Exception f) { p.logger.warn("No android.jar: $f") } }
+            def names = p.configurations.names.findAll { it ==~ /(?i).*debugCompileClasspath/ && !it.contains('Test') }.sort { it.length() }
+            if (names) try {
+                def libs = p.configurations.getByName(names.first()).incoming
+                libs.resolutionResult.allComponents.collect { it.id }.findAll { it instanceof ProjectComponentIdentifier && it.projectPath != p.path }
+                    .each { cp.entries.add(new ProjectDependency('/' + p.rootProject.project(it.projectPath).name)) }
+                jars.addAll(libs.artifactView {
+                    lenient(true)
+                    componentFilter { !(it instanceof ProjectComponentIdentifier) }
+                    attributes { attribute(Attribute.of('artifactType', String), 'android-classes-jar') }
+                }.files.files)
+            } catch (Exception e) { p.logger.warn("Some libraries are missing: $e") }
+            // What the last debug build made: R, BuildConfig and the module's Kotlin classes.
+            def out = p.layout.buildDirectory.get().asFile
+            def made = { String dir, String what -> def d = new File(out, dir); d.exists() ? p.fileTree(d).matching { include what }.files : [] }
+            jars.addAll(made('intermediates/compile_and_runtime_r_class_jar', '**/*ebug/**/R.jar'))
+            jars.addAll(made('intermediates/compile_r_class_jar', '**/*ebug/**/R.jar'))
+            ['intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes', 'tmp/kotlin-classes/debug'].each { jars.add(new File(out, it)) }
+            def files = new FileReferenceFactory()
+            jars.findAll { it.exists() }.each { def l = new Library(files.fromFile(it)); l.exported = true; cp.entries.add(l) }
+            [['src/main/java', 'main'], ['src/main/kotlin', 'main'], ['src/debug/java', 'main'], ['src/test/java', 'test'], ['src/androidTest/java', 'test'], [p.relativePath(new File(out, 'generated/source/buildConfig/debug')), 'main']].each { dir, set ->
+                if (p.file(dir).isDirectory() && !cp.entries.any { it instanceof SourceFolder && it.path == dir }) {
+                    def s = new SourceFolder(dir, "bin/$set")
+                    if (set == 'test') s.entryAttributes.put('test', 'true')
+                    cp.entries.add(s)
+                }
+            }
+        }
+    }
+}
